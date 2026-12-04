@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 from typing import List, Optional, Sequence
 
@@ -121,18 +122,32 @@ def _resolve_preset(manager: PresetManager, query: str):
     return None
 
 
+def _safe_print(text: str) -> None:
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(text.encode(enc, errors="replace").decode(enc, errors="replace"))
+
+
 def run_cli(argv: Optional[Sequence[str]] = None, base_dir: Optional[Path] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = build_parser()
     args = parser.parse_args(argv)
     base = base_dir or Path(__file__).resolve().parents[1]
     preset_mgr = PresetManager(base / "presets.json")
 
     if args.list_presets:
-        print("可用预设:")
+        _safe_print("可用预设:")
         for p in preset_mgr.all_presets():
             tag = "内置" if p.builtin else "自定义"
-            print(f"  - [{tag}] {p.name}")
-            print(f"      dirs={p.dirs} | files={p.files} | excludes={p.excludes}")
+            _safe_print(f"  - [{tag}] {p.name}")
+            _safe_print(f"      dirs={p.dirs} | files={p.files} | excludes={p.excludes}")
         return 0
 
     if not args.root:
@@ -197,30 +212,30 @@ def run_cli(argv: Optional[Sequence[str]] = None, base_dir: Optional[Path] = Non
         max_workers=max(1, min(64, args.threads)),
     )
 
-    print(f"[INFO] 开始扫描 {len(config.effective_roots())} 个目录...")
+    _safe_print(f"[INFO] 开始扫描 {len(config.effective_roots())} 个目录...")
     items = scan_directory(config)
     total_size = sum(max(0, it.size_bytes) for it in items)
-    print(f"[INFO] 扫描完成: 共匹配 {len(items)} 项，已知体积 {format_size(total_size)}")
+    _safe_print(f"[INFO] 扫描完成: 共匹配 {len(items)} 项，已知体积 {format_size(total_size)}")
 
     if items:
         groups = summarize_by_extension(items)[:8]
         group_text = ", ".join(f"{k}: {cnt}项 ({format_size(sz)})" for k, cnt, sz in groups)
-        print(f"[INFO] 分组统计: {group_text}")
+        _safe_print(f"[INFO] 分组统计: {group_text}")
 
     if args.export_csv:
         exported = export_items_to_csv(items, args.export_csv)
-        print(f"[INFO] 已导出 {exported} 条记录到 CSV: {args.export_csv}")
+        _safe_print(f"[INFO] 已导出 {exported} 条记录到 CSV: {args.export_csv}")
 
     if args.dry_run:
-        print("[INFO] Dry-Run 模式：未执行任何删除或移动操作。")
+        _safe_print("[INFO] Dry-Run 模式：未执行任何删除或移动操作。")
         return 0
 
     if not items:
-        print("[INFO] 没有需要清理的项目。")
+        _safe_print("[INFO] 没有需要清理的项目。")
         return 0
 
     log_dir = Path(args.log_dir) if args.log_dir else (base / "logs")
-    logger = CleanLogger(log_dir, on_log=lambda _lvl, line: print(line))
+    logger = CleanLogger(log_dir, on_log=lambda _lvl, line: _safe_print(line))
     summary = clean_items(
         items=items,
         root_path=" ; ".join(config.effective_roots()),
