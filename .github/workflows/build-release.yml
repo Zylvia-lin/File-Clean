@@ -1,14 +1,13 @@
-name: Daily Nuitka Build
+name: Build & Release (Nuitka)
 
 on:
-  schedule:
-    # 每天 UTC 18:00（北京时间 02:00）自动构建
-    - cron: "0 18 * * *"
-  push:
-    branches:
-      - main
-      - master
   workflow_dispatch:
+    inputs:
+      version:
+        description: "发布版本号（留空则自动按日期生成，如 v2026.12.04）"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -63,9 +62,14 @@ jobs:
         id: release_tag
         shell: pwsh
         run: |
-          $dateTag = Get-Date -Format "yyyy.MM.dd"
-          echo "tag=v$dateTag" >> $env:GITHUB_OUTPUT
-          echo "title=文件清理工具 v$dateTag" >> $env:GITHUB_OUTPUT
+          $custom = "${{ inputs.version }}".Trim()
+          if ($custom) {
+            $tag = $custom
+          } else {
+            $tag = "v" + (Get-Date -Format "yyyy.MM.dd")
+          }
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "title=文件清理工具 $tag" >> $env:GITHUB_OUTPUT
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -73,11 +77,10 @@ jobs:
           tag_name: ${{ steps.release_tag.outputs.tag }}
           name: ${{ steps.release_tag.outputs.title }}
           body: |
-            ## 文件清理工具 Windows 自动构建版
+            ## 文件清理工具 Windows 发布版
 
             - **下载即用**：直接下载下方 `FileClean.exe`（Windows x64 免安装单文件，基于 Nuitka 编译）。
             - **构建提交**：`${{ github.sha }}`
-            - **触发方式**：`${{ github.event_name }}`
           prerelease: false
           make_latest: "true"
           generate_release_notes: true
