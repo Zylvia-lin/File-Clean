@@ -59,18 +59,28 @@ jobs:
           path: dist/FileClean.exe
           retention-days: 14
 
-      - name: Publish Nightly Pre-release
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      - name: Generate release tag
+        id: release_tag
+        shell: pwsh
+        run: |
+          $dateTag = Get-Date -Format "yyyy.MM.dd"
+          echo "tag=v$dateTag" >> $env:GITHUB_OUTPUT
+          echo "title=文件清理工具 v$dateTag" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: nightly
-          name: "文件清理工具 Nightly Build"
+          tag_name: ${{ steps.release_tag.outputs.tag }}
+          name: ${{ steps.release_tag.outputs.title }}
           body: |
-            自动构建产物（基于 Nuitka 编译，Windows x64 免安装单文件）。
-            - 构建提交: `${{ github.sha }}`
-            - 触发方式: `${{ github.event_name }}`
-          prerelease: true
-          make_latest: "false"
+            ## 文件清理工具 Windows 自动构建版
+
+            - **下载即用**：直接下载下方 `FileClean.exe`（Windows x64 免安装单文件，基于 Nuitka 编译）。
+            - **构建提交**：`${{ github.sha }}`
+            - **触发方式**：`${{ github.event_name }}`
+          prerelease: false
+          make_latest: "true"
+          generate_release_notes: true
           files: dist/FileClean.exe
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
