@@ -6,8 +6,8 @@ from PySide6.QtCore import QThread, Signal
 
 from ..cleaner import clean_items
 from ..logger import CleanLogger
-from ..models import CleanSummary, DeleteMode, ScanConfig, ScanItem
-from ..scanner import scan_directory
+from ..models import CleanSummary, DeleteMode, ItemType, ScanConfig, ScanItem
+from ..scanner import get_dir_size, scan_directory
 
 
 class ScanWorker(QThread):
@@ -37,6 +37,37 @@ class ScanWorker(QThread):
             self.error.emit(str(exc))
 
 
+class DirSizeWorker(QThread):
+    """Asynchronously computes directory sizes after scanning without blocking the UI."""
+
+    size_updated = Signal(str, int)   # path, size_bytes
+    progress = Signal(int, int)       # done, total
+    finished_calc = Signal()
+
+    def __init__(self, items: Sequence[ScanItem], parent=None) -> None:
+        super().__init__(parent)
+        self._dirs = [
+            it for it in items if it.item_type == ItemType.DIR and it.size_bytes < 0
+        ]
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        total = len(self._dirs)
+        for idx, item in enumerate(self._dirs, start=1):
+            if self._cancelled:
+                break
+            size = get_dir_size(item.path, is_cancelled=lambda: self._cancelled)
+            if self._cancelled:
+                break
+            item.size_bytes = size
+            self.size_updated.emit(item.path, size)
+            self.progress.emit(idx, total)
+        self.finished_calc.emit()
+
+
 class CleanWorker(QThread):
     log_line = Signal(str, str)       # level, formatted_line
     progress = Signal(int, int, str)  # current, total, path
@@ -51,6 +82,7 @@ class CleanWorker(QThread):
         dir_patterns: Sequence[str],
         file_patterns: Sequence[str],
         log_dir: str,
+        quarantine_dir: str = "",
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -60,6 +92,7 @@ class CleanWorker(QThread):
         self._dir_patterns = list(dir_patterns)
         self._file_patterns = list(file_patterns)
         self._log_dir = log_dir
+        self._quarantine_dir = quarantine_dir
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -78,6 +111,7 @@ class CleanWorker(QThread):
                 dir_patterns=self._dir_patterns,
                 file_patterns=self._file_patterns,
                 logger=logger,
+                quarantine_dir=self._quarantine_dir,
                 on_progress=lambda cur, tot, it: self.progress.emit(cur, tot, it.path),
                 is_cancelled=lambda: self._cancelled,
             )

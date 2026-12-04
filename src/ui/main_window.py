@@ -3,22 +3,24 @@ from __future__ import annotations
 import html
 import os
 import subprocess
-import sys
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QFont
+from PySide6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -27,32 +29,33 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSpinBox,
     QSplitter,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from ..models import CleanSummary, DeleteMode, ItemType, ScanConfig, ScanItem, format_size
-from ..scanner import parse_patterns
-from .workers import CleanWorker, ScanWorker
-
-
-PRESETS: Dict[str, Dict[str, str]] = {
-    "CG / VFX 缓存 (abc / bgeo / geo / vdb)": {
-        "dirs": "geo, abc, cache, sim, flip, pyro, vdb, backup",
-        "files": ".abc, .bgeo, .bgeo.sc, .geo, .vdb, .sim, .simdata",
-    },
-    "临时与日志文件 (tmp / log / bak)": {
-        "dirs": "temp, tmp, logs, *cache*",
-        "files": ".tmp, .log, .bak, .old, ~$*",
-    },
-    "开发构建缓存 (__pycache__ / node_modules / dist)": {
-        "dirs": "__pycache__, .pytest_cache, node_modules, dist, build, .mypy_cache",
-        "files": ".pyc, .pyo, .DS_Store, Thumbs.db",
-    },
-}
+from ..cleaner import export_items_to_csv
+from ..logger import list_log_history
+from ..models import (
+    CleanSummary,
+    DeleteMode,
+    ItemType,
+    Preset,
+    ScanConfig,
+    ScanItem,
+    format_size,
+)
+from ..presets import PresetManager
+from ..scanner import (
+    parse_exclude_patterns,
+    parse_patterns,
+    summarize_by_extension,
+)
+from .workers import CleanWorker, DirSizeWorker, ScanWorker
 
 
 class SizeTableItem(QTableWidgetItem):
@@ -62,6 +65,10 @@ class SizeTableItem(QTableWidgetItem):
         super().__init__(format_size(size_bytes))
         self.size_bytes = size_bytes
         self.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+    def update_size(self, size_bytes: int) -> None:
+        self.size_bytes = size_bytes
+        self.setText(format_size(size_bytes))
 
     def __lt__(self, other: QTableWidgetItem) -> bool:
         if isinstance(other, SizeTableItem):
@@ -75,109 +82,224 @@ class MainWindow(QMainWindow):
         self.base_dir = base_dir or Path(__file__).resolve().parents[2]
         self.log_dir = self.base_dir / "logs"
         self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.preset_manager = PresetManager(self.base_dir / "presets.json")
 
         self._items: List[ScanItem] = []
+        self._path_to_size_item: Dict[str, SizeTableItem] = {}
         self._scan_worker: Optional[ScanWorker] = None
+        self._dir_size_worker: Optional[DirSizeWorker] = None
         self._clean_worker: Optional[CleanWorker] = None
         self._updating_table = False
 
-        self.setWindowTitle("文件清理工具")
-        self.resize(1120, 760)
+        self.setAcceptDrops(True)
+        self.setWindowTitle("CleanAbcGeo - 文件与缓存清理工具")
+        self.resize(1240, 840)
         self._build_ui()
         self._apply_styles()
-        self._append_log("INFO", "工具已就绪。请输入目标路径并设置筛选条件，点击“开始扫描”。")
+        self._refresh_preset_combo()
+        self._refresh_history_table()
+        self._append_log(
+            "INFO",
+            "工具已就绪。支持拖入多个文件夹、设置白名单/时间/体积/版本保留规则，点击“开始扫描”。",
+        )
+
+    # ---------- Drag & Drop & Window Close ----------
+
+    def closeEvent(self, event) -> None:
+        for worker in (self._scan_worker, self._dir_size_worker, self._clean_worker):
+            if worker is not None and worker.isRunning():
+                worker.cancel()
+                worker.wait(3000)
+        super().closeEvent(event)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        dirs: List[str] = []
+        for url in event.mimeData().urls():
+            local = url.toLocalFile()
+            if local and os.path.isdir(local):
+                dirs.append(os.path.normpath(local))
+        if dirs:
+            self._append_root_paths(dirs)
+
+    def _get_root_paths(self) -> List[str]:
+        raw = self.path_edit.text().strip()
+        if not raw:
+            return []
+        parts = [os.path.normpath(p.strip()) for p in raw.split(";") if p.strip()]
+        result: List[str] = []
+        seen = set()
+        for p in parts:
+            if p.lower() not in seen:
+                seen.add(p.lower())
+                result.append(p)
+        return result
+
+    def _append_root_paths(self, new_paths: List[str]) -> None:
+        existing = self._get_root_paths()
+        seen = {p.lower() for p in existing}
+        for p in new_paths:
+            norm = os.path.normpath(p)
+            if norm.lower() not in seen:
+                existing.append(norm)
+                seen.add(norm.lower())
+        self.path_edit.setText(" ; ".join(existing))
+
+    # ---------- UI Construction ----------
 
     def _build_ui(self) -> None:
         central = QWidget(self)
         self.setCentralWidget(central)
         root_layout = QVBoxLayout(central)
-        root_layout.setContentsMargins(12, 12, 12, 8)
-        root_layout.setSpacing(10)
+        root_layout.setContentsMargins(12, 10, 12, 8)
+        root_layout.setSpacing(8)
 
-        # 1. Target Path Group
-        path_group = QGroupBox("目标路径")
+        # 1. Target Path Group (Multi-root supported)
+        path_group = QGroupBox("目标路径（支持多目录，用分号 ; 分隔，或直接拖入多个文件夹）")
         path_layout = QHBoxLayout(path_group)
         self.path_edit = QLineEdit()
-        self.path_edit.setPlaceholderText("请输入或选择要扫描的文件夹路径，例如: D:\\Projects\\Shot01")
-        self.browse_btn = QPushButton("浏览...")
+        self.path_edit.setPlaceholderText("例如: D:\\Projects\\Shot01 ; Z:\\NAS\\Shot02")
+        self.browse_btn = QPushButton("选择目录...")
         self.browse_btn.clicked.connect(self._on_browse)
+        self.add_path_btn = QPushButton("追加目录...")
+        self.add_path_btn.clicked.connect(self._on_add_path)
         self.open_root_btn = QPushButton("打开目录")
         self.open_root_btn.clicked.connect(self._on_open_root)
         path_layout.addWidget(self.path_edit, 1)
         path_layout.addWidget(self.browse_btn)
+        path_layout.addWidget(self.add_path_btn)
         path_layout.addWidget(self.open_root_btn)
         root_layout.addWidget(path_group)
 
-        # 2. Filter Rules Group
-        filter_group = QGroupBox("筛选规则（多个条件用逗号、分号或换行分隔，支持 * 和 ? 通配符）")
+        # 2. Filter Rules & Protection Group
+        filter_group = QGroupBox("筛选与保护规则（多个条件用逗号、分号或换行分隔，支持 * 和 ? 通配符）")
         filter_grid = QGridLayout(filter_group)
-        filter_grid.setVerticalSpacing(8)
-        filter_grid.setHorizontalSpacing(10)
+        filter_grid.setVerticalSpacing(6)
+        filter_grid.setHorizontalSpacing(8)
 
-        # Preset row
+        # Row 0: Presets
         filter_grid.addWidget(QLabel("快捷预设:"), 0, 0)
+        preset_bar = QHBoxLayout()
         self.preset_combo = QComboBox()
-        self.preset_combo.addItem("自定义（手动输入）")
-        for name in PRESETS:
-            self.preset_combo.addItem(name)
         self.preset_combo.currentTextChanged.connect(self._on_preset_changed)
-        filter_grid.addWidget(self.preset_combo, 0, 1, 1, 2)
+        self.save_preset_btn = QPushButton("保存预设")
+        self.save_preset_btn.clicked.connect(self._on_save_preset)
+        self.del_preset_btn = QPushButton("删除预设")
+        self.del_preset_btn.clicked.connect(self._on_delete_preset)
+        self.import_preset_btn = QPushButton("导入")
+        self.import_preset_btn.clicked.connect(self._on_import_presets)
+        self.export_preset_btn = QPushButton("导出")
+        self.export_preset_btn.clicked.connect(self._on_export_presets)
+        preset_bar.addWidget(self.preset_combo, 1)
+        preset_bar.addWidget(self.save_preset_btn)
+        preset_bar.addWidget(self.del_preset_btn)
+        preset_bar.addWidget(self.import_preset_btn)
+        preset_bar.addWidget(self.export_preset_btn)
+        filter_grid.addLayout(preset_bar, 0, 1, 1, 3)
 
-        # Dir filter row
+        # Row 1: Dir filter
         self.dir_filter_cb = QCheckBox("按目录名称筛选:")
         self.dir_filter_cb.setChecked(True)
         self.dir_pattern_edit = QLineEdit("geo, abc, cache")
         self.dir_pattern_edit.setPlaceholderText("例如: geo, abc, cache, *tmp*, __pycache__")
         self.dir_filter_cb.toggled.connect(self.dir_pattern_edit.setEnabled)
         filter_grid.addWidget(self.dir_filter_cb, 1, 0)
-        filter_grid.addWidget(self.dir_pattern_edit, 1, 1, 1, 2)
+        filter_grid.addWidget(self.dir_pattern_edit, 1, 1, 1, 3)
 
-        # File filter row
+        # Row 2: File filter
         self.file_filter_cb = QCheckBox("按文件格式筛选:")
         self.file_filter_cb.setChecked(True)
         self.file_pattern_edit = QLineEdit(".abc, .bgeo, .bgeo.sc, .geo")
         self.file_pattern_edit.setPlaceholderText("例如: .abc, .bgeo.sc, .geo, .vdb, *.tmp, *.log")
         self.file_filter_cb.toggled.connect(self.file_pattern_edit.setEnabled)
         filter_grid.addWidget(self.file_filter_cb, 2, 0)
-        filter_grid.addWidget(self.file_pattern_edit, 2, 1, 1, 2)
+        filter_grid.addWidget(self.file_pattern_edit, 2, 1, 1, 3)
 
-        # Options row 1
-        opts_layout = QHBoxLayout()
-        self.recursive_cb = QCheckBox("递归扫描子目录")
+        # Row 3: Exclude / Whitelist
+        filter_grid.addWidget(QLabel("排除/白名单(保护):"), 3, 0)
+        self.exclude_pattern_edit = QLineEdit("*_final*, *publish*, *master*, *.hip, *.nk")
+        self.exclude_pattern_edit.setPlaceholderText("永不删除的目录或文件，例如: *_final*, *publish*, *.hip, *.nk")
+        filter_grid.addWidget(self.exclude_pattern_edit, 3, 1, 1, 3)
+
+        # Row 4: Advanced numeric filters (Age, Size, Version retention)
+        adv_layout = QHBoxLayout()
+        adv_layout.addWidget(QLabel("修改超过(天):"))
+        self.age_days_spin = QDoubleSpinBox()
+        self.age_days_spin.setRange(0.0, 3650.0)
+        self.age_days_spin.setDecimals(1)
+        self.age_days_spin.setSingleStep(1.0)
+        self.age_days_spin.setSpecialValueText("不限")
+        self.age_days_spin.setFixedWidth(85)
+        adv_layout.addWidget(self.age_days_spin)
+
+        adv_layout.addSpacing(12)
+        adv_layout.addWidget(QLabel("最小体积(MB):"))
+        self.min_size_spin = QDoubleSpinBox()
+        self.min_size_spin.setRange(0.0, 1048576.0)
+        self.min_size_spin.setDecimals(1)
+        self.min_size_spin.setSingleStep(50.0)
+        self.min_size_spin.setSpecialValueText("不限")
+        self.min_size_spin.setFixedWidth(95)
+        adv_layout.addWidget(self.min_size_spin)
+
+        adv_layout.addSpacing(12)
+        adv_layout.addWidget(QLabel("保留最新版本数:"))
+        self.keep_versions_spin = QSpinBox()
+        self.keep_versions_spin.setRange(0, 100)
+        self.keep_versions_spin.setSpecialValueText("不启用")
+        self.keep_versions_spin.setToolTip("自动识别同目录下 v001/v002/ver01 命名，保护最新 N 个版本不被清理")
+        self.keep_versions_spin.setFixedWidth(85)
+        adv_layout.addWidget(self.keep_versions_spin)
+
+        adv_layout.addSpacing(16)
+        self.recursive_cb = QCheckBox("递归子目录")
         self.recursive_cb.setChecked(True)
-        self.skip_inside_cb = QCheckBox("跳过已匹配目录内部（避免重复列出）")
+        self.skip_inside_cb = QCheckBox("跳过已匹配目录内部")
         self.skip_inside_cb.setChecked(True)
-        self.calc_dir_size_cb = QCheckBox("统计匹配目录大小（网络盘建议关闭）")
-        self.calc_dir_size_cb.setChecked(False)
+        self.async_dir_size_cb = QCheckBox("扫描后异步统计目录大小")
+        self.async_dir_size_cb.setChecked(False)
         self.case_sensitive_cb = QCheckBox("区分大小写")
         self.case_sensitive_cb.setChecked(False)
 
-        opts_layout.addWidget(self.recursive_cb)
-        opts_layout.addWidget(self.skip_inside_cb)
-        opts_layout.addWidget(self.calc_dir_size_cb)
-        opts_layout.addWidget(self.case_sensitive_cb)
-        opts_layout.addStretch(1)
+        adv_layout.addWidget(self.recursive_cb)
+        adv_layout.addWidget(self.skip_inside_cb)
+        adv_layout.addWidget(self.async_dir_size_cb)
+        adv_layout.addWidget(self.case_sensitive_cb)
+        adv_layout.addStretch(1)
+        filter_grid.addLayout(adv_layout, 4, 0, 1, 4)
 
-        filter_grid.addLayout(opts_layout, 3, 0, 1, 3)
-
-        # Options row 2 (Performance & Delete Mode)
+        # Row 5: Threads, Delete Mode, Quarantine Path
         perf_layout = QHBoxLayout()
-        perf_layout.addWidget(QLabel("并发扫描线程:"))
+        perf_layout.addWidget(QLabel("并发线程:"))
         self.threads_combo = QComboBox()
         for n in (4, 8, 16, 32):
             self.threads_combo.addItem(f"{n} 线程" + ("（推荐）" if n == 16 else ""), n)
-        self.threads_combo.setCurrentIndex(2)  # 16 threads
+        self.threads_combo.setCurrentIndex(2)
         perf_layout.addWidget(self.threads_combo)
 
-        perf_layout.addSpacing(18)
-        perf_layout.addWidget(QLabel("删除方式:"))
+        perf_layout.addSpacing(12)
+        perf_layout.addWidget(QLabel("清理方式:"))
         self.delete_mode_combo = QComboBox()
-        self.delete_mode_combo.addItem("移入回收站（安全推荐）", DeleteMode.RECYCLE_BIN)
+        self.delete_mode_combo.addItem("移入回收站（本地盘推荐）", DeleteMode.RECYCLE_BIN)
+        self.delete_mode_combo.addItem("移入隔离区（NAS/网络盘推荐）", DeleteMode.QUARANTINE)
         self.delete_mode_combo.addItem("永久删除（不可恢复）", DeleteMode.PERMANENT)
+        self.delete_mode_combo.currentIndexChanged.connect(self._on_delete_mode_changed)
         perf_layout.addWidget(self.delete_mode_combo)
-        perf_layout.addStretch(1)
 
-        filter_grid.addLayout(perf_layout, 4, 0, 1, 3)
+        perf_layout.addSpacing(12)
+        self.quarantine_label = QLabel("隔离目录:")
+        self.quarantine_edit = QLineEdit(str(self.base_dir / "_quarantine"))
+        self.quarantine_browse_btn = QPushButton("选择...")
+        self.quarantine_browse_btn.clicked.connect(self._on_browse_quarantine)
+        perf_layout.addWidget(self.quarantine_label)
+        perf_layout.addWidget(self.quarantine_edit, 1)
+        perf_layout.addWidget(self.quarantine_browse_btn)
+        filter_grid.addLayout(perf_layout, 5, 0, 1, 4)
+        self._on_delete_mode_changed()
+
         root_layout.addWidget(filter_group)
 
         # 3. Action Bar
@@ -197,6 +319,18 @@ class MainWindow(QMainWindow):
         self.invert_btn = QPushButton("反选")
         self.invert_btn.clicked.connect(self._on_invert_selection)
 
+        self.calc_sizes_btn = QPushButton("计算目录大小")
+        self.calc_sizes_btn.setEnabled(False)
+        self.calc_sizes_btn.clicked.connect(self._on_start_async_dir_size)
+
+        self.export_csv_btn = QPushButton("导出清单 (CSV)")
+        self.export_csv_btn.setEnabled(False)
+        self.export_csv_btn.clicked.connect(self._on_export_csv)
+
+        self.retry_failed_btn = QPushButton("重试失败项")
+        self.retry_failed_btn.setEnabled(False)
+        self.retry_failed_btn.clicked.connect(self._on_retry_failed)
+
         self.clean_btn = QPushButton("清理选中项")
         self.clean_btn.setObjectName("dangerBtn")
         self.clean_btn.setEnabled(False)
@@ -207,22 +341,44 @@ class MainWindow(QMainWindow):
 
         action_bar.addWidget(self.scan_btn)
         action_bar.addWidget(self.stop_btn)
-        action_bar.addSpacing(12)
+        action_bar.addSpacing(8)
         action_bar.addWidget(self.select_all_btn)
         action_bar.addWidget(self.unselect_all_btn)
         action_bar.addWidget(self.invert_btn)
+        action_bar.addSpacing(8)
+        action_bar.addWidget(self.calc_sizes_btn)
+        action_bar.addWidget(self.export_csv_btn)
+        action_bar.addWidget(self.retry_failed_btn)
         action_bar.addStretch(1)
         action_bar.addWidget(self.stats_label)
-        action_bar.addSpacing(12)
+        action_bar.addSpacing(8)
         action_bar.addWidget(self.clean_btn)
         root_layout.addLayout(action_bar)
 
-        # 4. Splitter: Results Table + Detailed Log Panel
+        # 4. Splitter: Results Table (+ Search & Group Summary) + Bottom Tabs (Log & History)
         splitter = QSplitter(Qt.Orientation.Vertical)
 
-        # Results Table
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["勾选", "类型", "名称", "大小", "修改时间", "完整路径"])
+        results_container = QWidget()
+        results_layout = QVBoxLayout(results_container)
+        results_layout.setContentsMargins(0, 0, 0, 0)
+        results_layout.setSpacing(6)
+
+        search_bar = QHBoxLayout()
+        search_bar.addWidget(QLabel("结果过滤:"))
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("输入名称或路径关键词实时筛选当前结果...")
+        self.search_edit.textChanged.connect(self._on_search_changed)
+        self.group_summary_label = QLabel("分组统计: -")
+        self.group_summary_label.setStyleSheet("color: #475569;")
+        search_bar.addWidget(self.search_edit, 1)
+        search_bar.addSpacing(12)
+        search_bar.addWidget(self.group_summary_label, 2)
+        results_layout.addLayout(search_bar)
+
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(
+            ["勾选", "类型", "名称", "大小", "修改时间", "状态", "完整路径"]
+        )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
@@ -238,18 +394,23 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         self.table.setColumnWidth(2, 220)
-        splitter.addWidget(self.table)
+        results_layout.addWidget(self.table, 1)
+        splitter.addWidget(results_container)
 
-        # Log Panel
+        # Bottom Tabs: Live Log + History
+        self.bottom_tabs = QTabWidget()
+
+        # Tab 1: Live Log
         log_container = QFrame()
         log_layout = QVBoxLayout(log_container)
-        log_layout.setContentsMargins(0, 4, 0, 0)
+        log_layout.setContentsMargins(6, 6, 6, 6)
         log_layout.setSpacing(6)
 
         log_header = QHBoxLayout()
-        log_header.addWidget(QLabel("清理日志"))
+        log_header.addWidget(QLabel("实时清理日志"))
         log_header.addStretch(1)
         self.open_log_dir_btn = QPushButton("打开日志目录")
         self.open_log_dir_btn.clicked.connect(self._on_open_log_dir)
@@ -264,8 +425,41 @@ class MainWindow(QMainWindow):
         self.log_view.setFont(QFont("Consolas", 9))
         self.log_view.setMaximumBlockCount(5000)
         log_layout.addWidget(self.log_view)
+        self.bottom_tabs.addTab(log_container, "实时日志")
 
-        splitter.addWidget(log_container)
+        # Tab 2: History
+        hist_container = QFrame()
+        hist_layout = QVBoxLayout(hist_container)
+        hist_layout.setContentsMargins(6, 6, 6, 6)
+        hist_layout.setSpacing(6)
+
+        hist_header = QHBoxLayout()
+        self.hist_summary_label = QLabel("历史统计: 共 0 次清理，累计释放 0 B")
+        self.hist_summary_label.setStyleSheet("font-weight: 600;")
+        self.refresh_hist_btn = QPushButton("刷新历史")
+        self.refresh_hist_btn.clicked.connect(self._refresh_history_table)
+        hist_header.addWidget(self.hist_summary_label)
+        hist_header.addStretch(1)
+        hist_header.addWidget(self.refresh_hist_btn)
+        hist_layout.addLayout(hist_header)
+
+        self.hist_table = QTableWidget(0, 7)
+        self.hist_table.setHorizontalHeaderLabels(
+            ["时间", "清理方式", "成功", "失败", "跳过", "释放空间", "目标路径"]
+        )
+        self.hist_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.hist_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.hist_table.setAlternatingRowColors(True)
+        self.hist_table.verticalHeader().setVisible(False)
+        self.hist_table.cellDoubleClicked.connect(self._on_history_double_clicked)
+        h_header = self.hist_table.horizontalHeader()
+        for col in range(6):
+            h_header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        h_header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        hist_layout.addWidget(self.hist_table)
+        self.bottom_tabs.addTab(hist_container, "历史记录")
+
+        splitter.addWidget(self.bottom_tabs)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 1)
         root_layout.addWidget(splitter, 1)
@@ -305,8 +499,8 @@ class MainWindow(QMainWindow):
                 background-color: transparent;
                 color: #1e293b;
             }
-            QLineEdit, QComboBox {
-                padding: 5px 8px;
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+                padding: 4px 8px;
                 border: 1px solid #cbd5e1;
                 border-radius: 4px;
                 background-color: #ffffff;
@@ -314,22 +508,15 @@ class MainWindow(QMainWindow):
                 selection-background-color: #2563eb;
                 selection-color: #ffffff;
             }
-            QLineEdit:disabled, QComboBox:disabled {
+            QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
                 background-color: #f1f5f9;
                 color: #94a3b8;
             }
-            QLineEdit:focus, QComboBox:focus {
+            QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
                 border: 1px solid #2563eb;
             }
-            QComboBox QAbstractItemView {
-                background-color: #ffffff;
-                color: #0f172a;
-                selection-background-color: #2563eb;
-                selection-color: #ffffff;
-                border: 1px solid #cbd5e1;
-            }
             QPushButton {
-                padding: 6px 14px;
+                padding: 5px 12px;
                 border: 1px solid #cbd5e1;
                 border-radius: 4px;
                 background-color: #ffffff;
@@ -409,70 +596,172 @@ class MainWindow(QMainWindow):
                 background-color: #2563eb;
                 border-radius: 3px;
             }
-            QMenu {
-                background-color: #ffffff;
-                color: #0f172a;
-                border: 1px solid #cbd5e1;
-            }
-            QMenu::item:selected {
-                background-color: #2563eb;
-                color: #ffffff;
-            }
             """
         )
 
-    # ---------- Slots & Actions ----------
+    # ---------- Preset Slots ----------
+
+    def _refresh_preset_combo(self, select_name: str = "") -> None:
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.clear()
+        self.preset_combo.addItem("自定义（手动输入）")
+        for p in self.preset_manager.all_presets():
+            self.preset_combo.addItem(p.name)
+        if select_name:
+            idx = self.preset_combo.findText(select_name)
+            if idx >= 0:
+                self.preset_combo.setCurrentIndex(idx)
+        self.preset_combo.blockSignals(False)
+
+    def _on_preset_changed(self, text: str) -> None:
+        preset = self.preset_manager.get(text)
+        if not preset:
+            return
+        self.dir_filter_cb.setChecked(bool(preset.dirs.strip()))
+        self.file_filter_cb.setChecked(bool(preset.files.strip()))
+        self.dir_pattern_edit.setText(preset.dirs)
+        self.file_pattern_edit.setText(preset.files)
+        self.exclude_pattern_edit.setText(preset.excludes)
+        self.age_days_spin.setValue(preset.min_age_days)
+        self.min_size_spin.setValue(preset.min_size_mb)
+        self.keep_versions_spin.setValue(preset.keep_latest_versions)
+
+    def _on_save_preset(self) -> None:
+        name, ok = QInputDialog.getText(self, "保存预设", "请输入预设名称:")
+        if not ok or not name.strip():
+            return
+        preset = Preset(
+            name=name.strip(),
+            dirs=self.dir_pattern_edit.text().strip() if self.dir_filter_cb.isChecked() else "",
+            files=self.file_pattern_edit.text().strip() if self.file_filter_cb.isChecked() else "",
+            excludes=self.exclude_pattern_edit.text().strip(),
+            min_age_days=self.age_days_spin.value(),
+            min_size_mb=self.min_size_spin.value(),
+            keep_latest_versions=self.keep_versions_spin.value(),
+            builtin=False,
+        )
+        self.preset_manager.upsert_custom(preset)
+        self._refresh_preset_combo(select_name=preset.name)
+        self._append_log("INFO", f"已保存自定义预设: {preset.name}")
+
+    def _on_delete_preset(self) -> None:
+        name = self.preset_combo.currentText()
+        if self.preset_manager.delete_custom(name):
+            self._refresh_preset_combo()
+            self._append_log("INFO", f"已删除自定义预设: {name}")
+        else:
+            QMessageBox.information(self, "提示", "仅支持删除用户自定义预设（内置预设不可删除）。")
+
+    def _on_import_presets(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入预设 JSON", str(self.base_dir), "JSON 文件 (*.json)"
+        )
+        if not path:
+            return
+        try:
+            count = self.preset_manager.import_from(path)
+            self._refresh_preset_combo()
+            QMessageBox.information(self, "导入成功", f"成功导入 {count} 条自定义预设。")
+        except Exception as exc:
+            QMessageBox.critical(self, "导入失败", str(exc))
+
+    def _on_export_presets(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出预设 JSON", str(self.base_dir / "presets_export.json"), "JSON 文件 (*.json)"
+        )
+        if not path:
+            return
+        try:
+            count = self.preset_manager.export_to(path)
+            QMessageBox.information(self, "导出成功", f"已导出 {count} 条预设至:\n{path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "导出失败", str(exc))
+
+    # ---------- Path & Mode Slots ----------
 
     def _on_browse(self) -> None:
-        initial = self.path_edit.text().strip() or str(Path.home())
+        roots = self._get_root_paths()
+        initial = roots[0] if roots else str(Path.home())
         folder = QFileDialog.getExistingDirectory(self, "选择要清理的目标目录", initial)
         if folder:
             self.path_edit.setText(os.path.normpath(folder))
 
+    def _on_add_path(self) -> None:
+        roots = self._get_root_paths()
+        initial = roots[-1] if roots else str(Path.home())
+        folder = QFileDialog.getExistingDirectory(self, "追加目标目录到队列", initial)
+        if folder:
+            self._append_root_paths([folder])
+
     def _on_open_root(self) -> None:
-        target = self.path_edit.text().strip()
-        if target and os.path.isdir(target):
-            os.startfile(target)
+        roots = self._get_root_paths()
+        if roots and os.path.isdir(roots[0]):
+            os.startfile(roots[0])
         else:
-            QMessageBox.warning(self, "提示", "请先输入一个有效的目录路径。")
+            QMessageBox.warning(self, "提示", "请先输入至少一个有效的目录路径。")
+
+    def _on_browse_quarantine(self) -> None:
+        initial = self.quarantine_edit.text().strip() or str(self.base_dir)
+        folder = QFileDialog.getExistingDirectory(self, "选择隔离区目录", initial)
+        if folder:
+            self.quarantine_edit.setText(os.path.normpath(folder))
+
+    def _on_delete_mode_changed(self) -> None:
+        mode: DeleteMode = self.delete_mode_combo.currentData()
+        is_quarantine = mode == DeleteMode.QUARANTINE
+        self.quarantine_label.setEnabled(is_quarantine)
+        self.quarantine_edit.setEnabled(is_quarantine)
+        self.quarantine_browse_btn.setEnabled(is_quarantine)
 
     def _on_open_log_dir(self) -> None:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         os.startfile(str(self.log_dir))
 
-    def _on_preset_changed(self, text: str) -> None:
-        preset = PRESETS.get(text)
-        if not preset:
-            return
-        self.dir_filter_cb.setChecked(True)
-        self.file_filter_cb.setChecked(True)
-        self.dir_pattern_edit.setText(preset["dirs"])
-        self.file_pattern_edit.setText(preset["files"])
+    # ---------- Busy State ----------
+
+    def _is_any_worker_running(self) -> bool:
+        return (
+            (self._scan_worker is not None and self._scan_worker.isRunning())
+            or (self._clean_worker is not None and self._clean_worker.isRunning())
+        )
 
     def _set_busy(self, busy: bool) -> None:
         self.scan_btn.setEnabled(not busy)
         self.browse_btn.setEnabled(not busy)
+        self.add_path_btn.setEnabled(not busy)
         self.path_edit.setEnabled(not busy)
         self.dir_filter_cb.setEnabled(not busy)
         self.file_filter_cb.setEnabled(not busy)
         self.dir_pattern_edit.setEnabled(not busy and self.dir_filter_cb.isChecked())
         self.file_pattern_edit.setEnabled(not busy and self.file_filter_cb.isChecked())
+        self.exclude_pattern_edit.setEnabled(not busy)
+        self.age_days_spin.setEnabled(not busy)
+        self.min_size_spin.setEnabled(not busy)
+        self.keep_versions_spin.setEnabled(not busy)
         self.preset_combo.setEnabled(not busy)
-        self.calc_dir_size_cb.setEnabled(not busy)
         self.threads_combo.setEnabled(not busy)
-        self.stop_btn.setEnabled(busy)
+        self.stop_btn.setEnabled(busy or (self._dir_size_worker is not None and self._dir_size_worker.isRunning()))
         self.select_all_btn.setEnabled(not busy)
         self.unselect_all_btn.setEnabled(not busy)
         self.invert_btn.setEnabled(not busy)
         if busy:
             self.clean_btn.setEnabled(False)
+            self.calc_sizes_btn.setEnabled(False)
+            self.export_csv_btn.setEnabled(False)
+            self.retry_failed_btn.setEnabled(False)
         else:
             self._update_stats()
 
+    # ---------- Scan & Async Dir Size ----------
+
     def _on_start_scan(self) -> None:
-        root_path = self.path_edit.text().strip()
-        if not root_path or not os.path.isdir(root_path):
-            QMessageBox.warning(self, "路径无效", "请输入或选择一个存在的文件夹路径。")
+        roots = self._get_root_paths()
+        if not roots:
+            QMessageBox.warning(self, "路径无效", "请输入或选择至少一个存在的文件夹路径。")
+            return
+        invalid = [r for r in roots if not os.path.isdir(r)]
+        if invalid:
+            QMessageBox.warning(self, "路径无效", f"以下目录不存在:\n" + "\n".join(invalid))
             return
 
         dir_patterns = (
@@ -485,38 +774,52 @@ class MainWindow(QMainWindow):
             if self.file_filter_cb.isChecked()
             else []
         )
+        exclude_patterns = parse_exclude_patterns(self.exclude_pattern_edit.text())
 
         if not dir_patterns and not file_patterns:
             QMessageBox.warning(self, "缺少筛选条件", "请至少启用并填写一个目录或文件筛选规则。")
             return
 
+        if self._dir_size_worker and self._dir_size_worker.isRunning():
+            self._dir_size_worker.cancel()
+            self._dir_size_worker.wait(1000)
+
+        min_size_bytes = int(self.min_size_spin.value() * 1024 * 1024)
         config = ScanConfig(
-            root_path=os.path.normpath(root_path),
+            root_paths=roots,
             dir_patterns=dir_patterns,
             file_patterns=file_patterns,
+            exclude_patterns=exclude_patterns,
             enable_dir_filter=self.dir_filter_cb.isChecked(),
             enable_file_filter=self.file_filter_cb.isChecked(),
             recursive=self.recursive_cb.isChecked(),
             skip_inside_matched_dir=self.skip_inside_cb.isChecked(),
             case_sensitive=self.case_sensitive_cb.isChecked(),
-            calc_dir_size=self.calc_dir_size_cb.isChecked(),
+            calc_dir_size=False,  # Always fast scan; dir sizes computed asynchronously
+            min_age_days=self.age_days_spin.value(),
+            min_size_bytes=min_size_bytes,
+            keep_latest_versions=self.keep_versions_spin.value(),
             max_workers=int(self.threads_combo.currentData() or 16),
         )
 
         self._items.clear()
+        self._path_to_size_item.clear()
         self._updating_table = True
         self.table.setSortingEnabled(False)
         self.table.setRowCount(0)
         self._updating_table = False
 
         self._set_busy(True)
-        self.progress_bar.setRange(0, 0)  # Indeterminate while scanning
+        self.progress_bar.setRange(0, 0)
         self.progress_bar.setFormat("正在扫描...")
         self.statusBar().showMessage("正在扫描...")
         self._append_log(
             "INFO",
-            f"开始扫描 ({config.max_workers} 线程, 统计目录大小={'开' if config.calc_dir_size else '关'}): "
-            f"{config.root_path} | 目录规则: {dir_patterns or '无'} | 文件规则: {file_patterns or '无'}",
+            f"开始扫描 {len(roots)} 个目录 ({config.max_workers} 线程) | "
+            f"白名单: {exclude_patterns or '无'} | "
+            f"超过天数: {config.min_age_days or '不限'} | "
+            f"最小体积: {self.min_size_spin.value() or '不限'} MB | "
+            f"保留版本: {config.keep_latest_versions or '不启用'}",
         )
 
         self._scan_worker = ScanWorker(config, self)
@@ -533,6 +836,7 @@ class MainWindow(QMainWindow):
         self._updating_table = True
         start_row = self.table.rowCount()
         self.table.setRowCount(start_row + len(batch))
+        query = self.search_edit.text().strip().lower()
         for offset, item in enumerate(batch):
             row = start_row + offset
             chk_item = QTableWidgetItem()
@@ -551,7 +855,10 @@ class MainWindow(QMainWindow):
 
             name_item = QTableWidgetItem(item.name)
             size_item = SizeTableItem(item.size_bytes)
+            self._path_to_size_item[item.path] = size_item
             mtime_item = QTableWidgetItem(item.mtime_str)
+            status_item = QTableWidgetItem("")
+            status_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             path_item = QTableWidgetItem(item.path)
 
             self.table.setItem(row, 0, chk_item)
@@ -559,7 +866,11 @@ class MainWindow(QMainWindow):
             self.table.setItem(row, 2, name_item)
             self.table.setItem(row, 3, size_item)
             self.table.setItem(row, 4, mtime_item)
-            self.table.setItem(row, 5, path_item)
+            self.table.setItem(row, 5, status_item)
+            self.table.setItem(row, 6, path_item)
+
+            if query and query not in item.name.lower() and query not in item.path.lower():
+                self.table.setRowHidden(row, True)
         self._updating_table = False
 
     def _on_scan_progress(self, current_dir: str, count: int, scanned_dirs: int) -> None:
@@ -572,6 +883,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
         self.progress_bar.setFormat("扫描完成 (100%)")
+        self._scan_worker = None
         self._set_busy(False)
         self._update_stats()
 
@@ -583,17 +895,70 @@ class MainWindow(QMainWindow):
         )
         self._append_log(
             "INFO",
-            f"扫描完成：共匹配 {len(items)} 项，已知大小 {size_note}。请勾选确认后点击“清理选中项”。",
+            f"扫描完成：共匹配 {len(items)} 项，已知大小 {size_note}。",
         )
-        self._scan_worker = None
+
+        if self.async_dir_size_cb.isChecked() and has_uncounted:
+            self._on_start_async_dir_size()
+
+    def _on_start_async_dir_size(self) -> None:
+        uncounted = [
+            it for it in self._items if it.item_type == ItemType.DIR and it.size_bytes < 0
+        ]
+        if not uncounted:
+            return
+        if self._dir_size_worker and self._dir_size_worker.isRunning():
+            return
+
+        self.calc_sizes_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.statusBar().showMessage(f"正在后台统计 {len(uncounted)} 个目录的大小...")
+        self._dir_size_worker = DirSizeWorker(self._items, self)
+        self._dir_size_worker.size_updated.connect(self._on_dir_size_updated)
+        self._dir_size_worker.progress.connect(self._on_dir_size_progress)
+        self._dir_size_worker.finished_calc.connect(self._on_dir_size_finished)
+        self._dir_size_worker.start()
+
+    def _on_dir_size_updated(self, path: str, size_bytes: int) -> None:
+        size_item = self._path_to_size_item.get(path)
+        if size_item is not None:
+            size_item.update_size(size_bytes)
+
+    def _on_dir_size_progress(self, done: int, total: int) -> None:
+        self.statusBar().showMessage(f"正在后台统计目录大小 ({done}/{total})...")
+        if done % 5 == 0 or done == total:
+            self._update_stats()
+
+    def _on_dir_size_finished(self) -> None:
+        self._dir_size_worker = None
+        self.stop_btn.setEnabled(self._is_any_worker_running())
+        self._update_stats()
+        self.statusBar().showMessage("后台目录大小统计完成。")
 
     def _on_stop(self) -> None:
         if self._scan_worker and self._scan_worker.isRunning():
             self._scan_worker.cancel()
             self._append_log("WARN", "正在停止扫描...")
+        if self._dir_size_worker and self._dir_size_worker.isRunning():
+            self._dir_size_worker.cancel()
+            self._append_log("WARN", "正在停止目录大小统计...")
         if self._clean_worker and self._clean_worker.isRunning():
             self._clean_worker.cancel()
             self._append_log("WARN", "正在停止清理...")
+
+    # ---------- Table Selection, Search & Stats ----------
+
+    def _on_search_changed(self, text: str) -> None:
+        query = text.strip().lower()
+        for row in range(self.table.rowCount()):
+            if not query:
+                self.table.setRowHidden(row, False)
+                continue
+            name_item = self.table.item(row, 2)
+            path_item = self.table.item(row, 6)
+            name_txt = name_item.text().lower() if name_item else ""
+            path_txt = path_item.text().lower() if path_item else ""
+            self.table.setRowHidden(row, (query not in name_txt) and (query not in path_txt))
 
     def _on_table_item_changed(self, changed_item: QTableWidgetItem) -> None:
         if self._updating_table or changed_item.column() != 0:
@@ -607,6 +972,8 @@ class MainWindow(QMainWindow):
         self._updating_table = True
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         for row in range(self.table.rowCount()):
+            if self.table.isRowHidden(row):
+                continue
             cell = self.table.item(row, 0)
             if cell is not None:
                 cell.setCheckState(state)
@@ -619,6 +986,8 @@ class MainWindow(QMainWindow):
     def _on_invert_selection(self) -> None:
         self._updating_table = True
         for row in range(self.table.rowCount()):
+            if self.table.isRowHidden(row):
+                continue
             cell = self.table.item(row, 0)
             if cell is not None:
                 new_checked = cell.checkState() != Qt.CheckState.Checked
@@ -640,11 +1009,71 @@ class MainWindow(QMainWindow):
         self.stats_label.setText(
             f"已选 {len(selected)} / {total} 项，预计释放 {size_str}"
         )
-        is_running = (
-            (self._scan_worker is not None and self._scan_worker.isRunning())
-            or (self._clean_worker is not None and self._clean_worker.isRunning())
-        )
+
+        # Group summary
+        if self._items:
+            groups = summarize_by_extension(self._items)[:5]
+            parts = [f"{k}: {cnt}项({format_size(sz)})" for k, cnt, sz in groups]
+            self.group_summary_label.setText("分组统计: " + " | ".join(parts))
+        else:
+            self.group_summary_label.setText("分组统计: -")
+
+        is_running = self._is_any_worker_running()
         self.clean_btn.setEnabled((not is_running) and len(selected) > 0)
+        self.export_csv_btn.setEnabled((not is_running) and total > 0)
+
+        has_uncounted_dirs = any(
+            it.item_type == ItemType.DIR and it.size_bytes < 0 for it in self._items
+        )
+        dir_calc_running = self._dir_size_worker is not None and self._dir_size_worker.isRunning()
+        self.calc_sizes_btn.setEnabled((not is_running) and (not dir_calc_running) and has_uncounted_dirs)
+
+        has_failed = any(it.status == "FAILED" for it in self._items)
+        self.retry_failed_btn.setEnabled((not is_running) and has_failed)
+
+    # ---------- Dry-Run CSV Export ----------
+
+    def _on_export_csv(self) -> None:
+        if not self._items:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出清理清单 (Dry-Run CSV)",
+            str(self.base_dir / "clean_preview.csv"),
+            "CSV 文件 (*.csv)",
+        )
+        if not path:
+            return
+        try:
+            count = export_items_to_csv(self._items, path)
+            self._append_log("INFO", f"已导出 {count} 条扫描结果到 CSV: {path}")
+            QMessageBox.information(self, "导出成功", f"已导出 {count} 条清单至:\n{path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "导出失败", str(exc))
+
+    # ---------- Clean & Retry Failed ----------
+
+    def _on_retry_failed(self) -> None:
+        failed_items = [it for it in self._items if it.status == "FAILED"]
+        if not failed_items:
+            return
+        for it in self._items:
+            it.checked = it.status == "FAILED"
+        self._sync_table_checkstates()
+        self._on_start_clean()
+
+    def _sync_table_checkstates(self) -> None:
+        self._updating_table = True
+        for row in range(self.table.rowCount()):
+            cell = self.table.item(row, 0)
+            if cell is not None:
+                scan_item: Optional[ScanItem] = cell.data(Qt.ItemDataRole.UserRole)
+                if scan_item is not None:
+                    cell.setCheckState(
+                        Qt.CheckState.Checked if scan_item.checked else Qt.CheckState.Unchecked
+                    )
+        self._updating_table = False
+        self._update_stats()
 
     def _on_start_clean(self) -> None:
         selected = [it for it in self._items if it.checked]
@@ -652,26 +1081,32 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "当前没有勾选任何要清理的项目。")
             return
 
+        delete_mode: DeleteMode = self.delete_mode_combo.currentData()
+        quarantine_dir = self.quarantine_edit.text().strip()
+        if delete_mode == DeleteMode.QUARANTINE and not quarantine_dir:
+            QMessageBox.warning(self, "缺少隔离目录", "请先选择一个有效的隔离区目录。")
+            return
+
         dir_count = sum(1 for it in selected if it.item_type == ItemType.DIR)
         file_count = sum(1 for it in selected if it.item_type == ItemType.FILE)
         total_size = sum(max(0, it.size_bytes) for it in selected)
         has_uncounted = any(it.size_bytes < 0 for it in selected)
         size_str = f"{format_size(total_size)}+（部分目录未统计大小）" if has_uncounted else format_size(total_size)
-        delete_mode: DeleteMode = self.delete_mode_combo.currentData()
 
-        mode_desc = (
-            "移入 Windows 回收站（可从回收站恢复）"
-            if delete_mode == DeleteMode.RECYCLE_BIN
-            else "永久删除（不可恢复，请务必确认！）"
-        )
+        if delete_mode == DeleteMode.RECYCLE_BIN:
+            mode_desc = "移入 Windows 回收站（可从回收站恢复）"
+        elif delete_mode == DeleteMode.QUARANTINE:
+            mode_desc = f"移入隔离区（保留目录结构）:\n  {quarantine_dir}"
+        else:
+            mode_desc = "永久删除（不可恢复，请务必确认！）"
 
         msg = (
             f"即将清理以下已勾选内容：\n\n"
             f"• 目录数量: {dir_count} 个\n"
             f"• 文件数量: {file_count} 个\n"
             f"• 预计释放: {size_str}\n"
-            f"• 删除方式: {mode_desc}\n\n"
-            f"确认开始清理吗？"
+            f"• 清理方式: {mode_desc}\n\n"
+            f"确认开始执行吗？"
         )
         reply = QMessageBox.question(
             self,
@@ -682,6 +1117,10 @@ class MainWindow(QMainWindow):
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
+
+        if self._dir_size_worker and self._dir_size_worker.isRunning():
+            self._dir_size_worker.cancel()
+            self._dir_size_worker.wait(1000)
 
         dir_patterns = (
             parse_patterns(self.dir_pattern_edit.text(), is_file=False)
@@ -702,11 +1141,12 @@ class MainWindow(QMainWindow):
 
         self._clean_worker = CleanWorker(
             items=selected,
-            root_path=os.path.normpath(self.path_edit.text().strip()),
+            root_path=" ; ".join(self._get_root_paths()),
             delete_mode=delete_mode,
             dir_patterns=dir_patterns,
             file_patterns=file_patterns,
             log_dir=str(self.log_dir),
+            quarantine_dir=quarantine_dir,
             parent=self,
         )
         self._clean_worker.log_line.connect(self._append_log)
@@ -720,31 +1160,52 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"正在清理 ({current}/{total}): {path}")
 
     def _on_clean_finished(self, summary: CleanSummary) -> None:
-        # Remove successfully deleted or skipped-as-gone items from the table
         removed_paths = {
             r.item.path for r in summary.records if r.status in ("SUCCESS", "SKIPPED")
         }
+        failed_map = {
+            r.item.path: r.message for r in summary.records if r.status == "FAILED"
+        }
         self._items = [it for it in self._items if it.path not in removed_paths]
+        for p in removed_paths:
+            self._path_to_size_item.pop(p, None)
 
         self._updating_table = True
         self.table.setSortingEnabled(False)
         for row in range(self.table.rowCount() - 1, -1, -1):
             cell = self.table.item(row, 0)
-            if cell is not None:
-                scan_item: Optional[ScanItem] = cell.data(Qt.ItemDataRole.UserRole)
-                if scan_item is not None and scan_item.path in removed_paths:
-                    self.table.removeRow(row)
+            if cell is None:
+                continue
+            scan_item: Optional[ScanItem] = cell.data(Qt.ItemDataRole.UserRole)
+            if scan_item is None:
+                continue
+            if scan_item.path in removed_paths:
+                self.table.removeRow(row)
+            elif scan_item.path in failed_map:
+                err_msg = failed_map[scan_item.path]
+                status_cell = self.table.item(row, 5)
+                if status_cell is not None:
+                    status_cell.setText("失败")
+                    status_cell.setToolTip(err_msg)
+                for c in range(self.table.columnCount()):
+                    item_c = self.table.item(row, c)
+                    if item_c is not None:
+                        item_c.setBackground(QColor("#fee2e2"))
+                        item_c.setForeground(QColor("#991b1b"))
         self.table.setSortingEnabled(True)
         self._updating_table = False
 
         self.progress_bar.setValue(self.progress_bar.maximum())
+        self._clean_worker = None
         self._set_busy(False)
         self._update_stats()
+        self._refresh_history_table()
         self.statusBar().showMessage(
             f"清理完成：成功 {summary.succeeded}，失败 {summary.failed}，跳过 {summary.skipped}，"
             f"释放 {format_size(summary.freed_bytes)}"
         )
 
+        extra = f"\n• 隔离目录: {summary.quarantine_dir}" if summary.quarantine_dir else ""
         QMessageBox.information(
             self,
             "清理完成",
@@ -753,19 +1214,20 @@ class MainWindow(QMainWindow):
             f"• 失败: {summary.failed} 项\n"
             f"• 跳过: {summary.skipped} 项\n"
             f"• 释放空间: {format_size(summary.freed_bytes)}\n"
-            f"• 耗时: {summary.elapsed_seconds:.2f} 秒\n\n"
+            f"• 耗时: {summary.elapsed_seconds:.2f} 秒{extra}\n\n"
             f"详细日志已保存至:\n{summary.log_file}",
         )
-        self._clean_worker = None
 
     def _on_worker_error(self, message: str) -> None:
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
+        self._scan_worker = None
+        self._clean_worker = None
         self._set_busy(False)
         self._append_log("ERROR", f"操作出错: {message}")
         QMessageBox.critical(self, "错误", message)
-        self._scan_worker = None
-        self._clean_worker = None
+
+    # ---------- Context Menu ----------
 
     def _on_table_context_menu(self, pos) -> None:
         row = self.table.rowAt(pos.y())
@@ -782,11 +1244,65 @@ class MainWindow(QMainWindow):
         open_action = QAction("在资源管理器中定位", self)
         open_action.triggered.connect(lambda: self._reveal_in_explorer(scan_item.path))
         menu.addAction(open_action)
+
+        copy_action = QAction("复制完整路径", self)
+        copy_action.triggered.connect(lambda: QApplication.clipboard().setText(scan_item.path))
+        menu.addAction(copy_action)
+
+        whitelist_action = QAction(f"将 \"{scan_item.name}\" 加入白名单并取消勾选", self)
+        whitelist_action.triggered.connect(lambda: self._add_to_whitelist(row, scan_item))
+        menu.addAction(whitelist_action)
+
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def _reveal_in_explorer(self, path: str) -> None:
         if os.path.exists(path):
             subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+
+    def _add_to_whitelist(self, row: int, scan_item: ScanItem) -> None:
+        current = self.exclude_pattern_edit.text().strip()
+        existing = parse_exclude_patterns(current)
+        if scan_item.name.lower() not in {p.lower() for p in existing}:
+            new_text = f"{current}, {scan_item.name}" if current else scan_item.name
+            self.exclude_pattern_edit.setText(new_text)
+        scan_item.checked = False
+        self._updating_table = True
+        cell = self.table.item(row, 0)
+        if cell is not None:
+            cell.setCheckState(Qt.CheckState.Unchecked)
+        self._updating_table = False
+        self._update_stats()
+        self._append_log("INFO", f"已将 '{scan_item.name}' 加入白名单并取消勾选。")
+
+    # ---------- History Panel ----------
+
+    def _refresh_history_table(self) -> None:
+        entries = list_log_history(self.log_dir)
+        total_freed = sum(e.freed_bytes for e in entries)
+        self.hist_summary_label.setText(
+            f"历史统计: 共 {len(entries)} 次清理，累计释放 {format_size(total_freed)}"
+        )
+        self.hist_table.setRowCount(len(entries))
+        for row, entry in enumerate(entries):
+            t_item = QTableWidgetItem(entry.start_time)
+            t_item.setData(Qt.ItemDataRole.UserRole, entry.file_path)
+            self.hist_table.setItem(row, 0, t_item)
+            self.hist_table.setItem(row, 1, QTableWidgetItem(entry.delete_mode))
+            self.hist_table.setItem(row, 2, QTableWidgetItem(str(entry.succeeded)))
+            self.hist_table.setItem(row, 3, QTableWidgetItem(str(entry.failed)))
+            self.hist_table.setItem(row, 4, QTableWidgetItem(str(entry.skipped)))
+            self.hist_table.setItem(row, 5, QTableWidgetItem(entry.freed_text))
+            self.hist_table.setItem(row, 6, QTableWidgetItem(entry.root_path))
+
+    def _on_history_double_clicked(self, row: int, _col: int) -> None:
+        cell = self.hist_table.item(row, 0)
+        if cell is None:
+            return
+        log_path = cell.data(Qt.ItemDataRole.UserRole)
+        if log_path and os.path.isfile(log_path):
+            os.startfile(log_path)
+
+    # ---------- Logging ----------
 
     def _append_log(self, level: str, message: str) -> None:
         color_map = {
