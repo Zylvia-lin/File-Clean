@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Build & Nuitka outputs
+dist/
+build/
+*.build/
+*.dist/
+*.onefile-build/
+*.spec
+
+# Runtime logs
+logs/
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

@@ -1,0 +1,76 @@
+name: Daily Nuitka Build
+
+on:
+  schedule:
+    # 每天 UTC 18:00（北京时间 02:00）自动构建
+    - cron: "0 18 * * *"
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows EXE (Nuitka)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install nuitka zstandard ordered-set
+
+      - name: Run unit tests
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: Build single-file EXE with Nuitka
+        run: |
+          python -m nuitka `
+            --standalone `
+            --onefile `
+            --windows-console-mode=disable `
+            --enable-plugin=pyside6 `
+            --windows-icon-from-ico=assets/app.ico `
+            --include-data-file=assets/app.ico=assets/app.ico `
+            --assume-yes-for-downloads `
+            --output-dir=dist `
+            --output-filename=FileClean.exe `
+            main.py
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FileClean-windows-x64
+          path: dist/FileClean.exe
+          retention-days: 14
+
+      - name: Publish Nightly Pre-release
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly
+          name: "文件清理工具 Nightly Build"
+          body: |
+            自动构建产物（基于 Nuitka 编译，Windows x64 免安装单文件）。
+            - 构建提交: `${{ github.sha }}`
+            - 触发方式: `${{ github.event_name }}`
+          prerelease: true
+          make_latest: "false"
+          files: dist/FileClean.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
