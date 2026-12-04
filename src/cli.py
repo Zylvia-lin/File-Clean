@@ -19,8 +19,8 @@ from .scanner import (
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="CleanAbcGeo",
-        description="CleanAbcGeo - CG/VFX 缓存与文件批量清理工具 (CLI 无头模式)",
+        prog="FileClean",
+        description="文件清理工具 - CG/VFX 缓存与文件批量清理工具 (CLI 无头模式)",
     )
     parser.add_argument(
         "--cli",

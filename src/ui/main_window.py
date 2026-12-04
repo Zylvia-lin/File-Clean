@@ -92,7 +92,7 @@ class MainWindow(QMainWindow):
         self._updating_table = False
 
         self.setAcceptDrops(True)
-        self.setWindowTitle("CleanAbcGeo - 文件与缓存清理工具")
+        self.setWindowTitle("文件清理工具")
         self.resize(1240, 840)
         self._build_ui()
         self._apply_styles()

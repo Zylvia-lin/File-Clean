@@ -1,4 +1,4 @@
-# 文件清理工具 (CleanAbcGeo)
+# 文件清理工具
 
 <p align="center">
   <img src="assets/app.png" alt="文件清理工具" width="96" height="96" />
