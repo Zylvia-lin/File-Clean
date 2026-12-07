@@ -166,41 +166,87 @@ def get_running_exe_path() -> Optional[Path]:
 
 
 def launch_updater_script(new_exe_path: Path, current_exe_path: Path) -> Path:
-    """Create and launch a detached Windows .bat script that waits for this process
-    to exit, places the new EXE alongside/replacing the old one, and starts it.
+    """Create and launch a hidden PowerShell updater script that waits for this
+    process to exit (with a bounded timeout), moves the new EXE into place,
+    cleans up the old EXE if renamed, and starts the new EXE.
     """
     target_dir = current_exe_path.parent
     target_exe = target_dir / new_exe_path.name
     pid = os.getpid()
 
-    bat_path = Path(tempfile.gettempdir()) / f"fileclean_update_{pid}.bat"
-    # If new exe name differs from old exe name (e.g. FileClean_v1.0.0.exe -> FileClean_v1.0.1.exe),
-    # move the new exe in and remove the old exe after it exits.
+    ps1_path = Path(tempfile.gettempdir()) / f"fileclean_update_{pid}.ps1"
     same_name = target_exe.resolve() == current_exe_path.resolve()
-    cleanup_old = "" if same_name else f'if exist "{current_exe_path}" del /f /q "{current_exe_path}"\r\n'
 
-    bat_content = (
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        f":wait_loop\r\n"
-        f'tasklist /FI "PID eq {pid}" 2>nul | find /I "{pid}" >nul\r\n'
-        "if not errorlevel 1 (\r\n"
-        "    timeout /t 1 /nobreak >nul\r\n"
-        "    goto wait_loop\r\n"
-        ")\r\n"
-        "timeout /t 1 /nobreak >nul\r\n"
-        f'move /Y "{new_exe_path}" "{target_exe}" >nul\r\n'
-        f"{cleanup_old}"
-        f'start "" "{target_exe}"\r\n'
-        'del /f /q "%~f0"\r\n'
-    )
-    bat_path.write_text(bat_content, encoding="utf-8")
+    def _ps_quote(p: Path) -> str:
+        return "'" + str(p).replace("'", "''") + "'"
 
-    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
-        subprocess, "DETACHED_PROCESS", 0x00000008
-    )
+    ps1_content = f"""$ErrorActionPreference = 'SilentlyContinue'
+$oldPid = {pid}
+$newExe = {_ps_quote(new_exe_path)}
+$targetExe = {_ps_quote(target_exe)}
+$currentExe = {_ps_quote(current_exe_path)}
+$sameName = ${str(same_name).lower()}
+
+# Wait up to 8 seconds for the old process to exit cleanly
+for ($i = 0; $i -lt 16; $i++) {{
+    if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{
+        break
+    }}
+    Start-Sleep -Milliseconds 500
+}}
+# Force-stop if still lingering
+if (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) {{
+    Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
+}}
+
+# Retry moving the new EXE into place (handles Nuitka bootloader lock release)
+$moved = $false
+for ($i = 0; $i -lt 15; $i++) {{
+    try {{
+        Move-Item -LiteralPath $newExe -Destination $targetExe -Force -ErrorAction Stop
+        $moved = $true
+        break
+    }} catch {{
+        Start-Sleep -Milliseconds 500
+    }}
+}}
+
+if ($moved -and -not $sameName -and (Test-Path -LiteralPath $currentExe)) {{
+    for ($i = 0; $i -lt 10; $i++) {{
+        try {{
+            Remove-Item -LiteralPath $currentExe -Force -ErrorAction Stop
+            break
+        }} catch {{
+            Start-Sleep -Milliseconds 400
+        }}
+    }}
+}}
+
+$launchPath = if ($moved) {{ $targetExe }} else {{ $newExe }}
+if (Test-Path -LiteralPath $launchPath) {{
+    Start-Process -FilePath $launchPath
+}}
+
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+"""
+    ps1_path.write_text(ps1_content, encoding="utf-8-sig")
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     subprocess.Popen(
-        ["cmd.exe", "/c", str(bat_path)],
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(ps1_path),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         creationflags=creation_flags,
         close_fds=True,
     )

@@ -360,6 +360,7 @@ class UpdateDialog(QDialog):
                 launch_updater_script(new_exe, current_exe)
                 self.accept()
                 QApplication.quit()
+                QTimer.singleShot(150, lambda: os._exit(0))
             except Exception as exc:
                 QMessageBox.warning(self, "自动替换失败", f"请手动运行已下载的新版本：\n{new_exe}\n\n原因：{exc}")
                 os.startfile(str(new_exe.parent))
