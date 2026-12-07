@@ -109,6 +109,19 @@ jobs:
             --output-filename=$exeName `
             main.py
 
+      - name: Package Skill bundle with bundled EXE
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.release_tag.outputs.tag }}"
+          $exeName = "${{ steps.release_tag.outputs.exe_name }}"
+          $stageRoot = "dist/skill_stage/file-clean-cli"
+          New-Item -ItemType Directory -Force -Path "$stageRoot/bin" | Out-Null
+          Copy-Item -Path "skills/file-clean-cli/SKILL.md" -Destination "$stageRoot/SKILL.md" -Force
+          Copy-Item -Path "dist/$exeName" -Destination "$stageRoot/bin/FileClean.exe" -Force
+          $zipPath = "dist/file-clean-cli-skill_$tag.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path "$stageRoot" -DestinationPath $zipPath -CompressionLevel Optimal
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -135,6 +148,7 @@ jobs:
           ## 文件清理工具 $tag Windows 发布版
 
           - **下载即用**：直接下载下方 ``$exeName``（Windows x64 免安装单文件，基于 Nuitka 编译）。
+          - **Agent Skill 完整包**：下载下方 ``file-clean-cli-skill_$tag.zip``，解压至你的 Agent Skills 目录（如 ``~/.agents/skills/``），已内置 ``SKILL.md`` 与 ``bin/FileClean.exe``，开箱即用、无需 Python 环境。
           - **构建提交**：``${{ github.sha }}``
 
           ### 更新日志
@@ -152,6 +166,8 @@ jobs:
           prerelease: false
           make_latest: "true"
           generate_release_notes: false
-          files: dist/${{ steps.release_tag.outputs.exe_name }}
+          files: |
+            dist/${{ steps.release_tag.outputs.exe_name }}
+            dist/file-clean-cli-skill_${{ steps.release_tag.outputs.tag }}.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

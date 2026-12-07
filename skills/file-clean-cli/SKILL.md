@@ -9,11 +9,13 @@ Use this skill whenever the user wants to scan, audit, or clean CG/VFX caches (H
 
 ## Executable Resolution
 
-Resolve the CLI entry point in this order:
-1. Packaged EXE if available (e.g., `FileClean_v*.exe` in `dist/` or PATH)
-2. Source entry point: `python f:\dsh\CleanAbcGeo\main.py` (or `python main.py` when inside the repo)
+Resolve the CLI entry point in this order (no Python environment required when using the bundled EXE):
+1. **Bundled EXE in this skill folder (recommended)**: `<skill-dir>/bin/FileClean.exe` (included automatically in the Release `file-clean-cli-skill_*.zip` bundle).
+2. **Installed EXE**: `FileClean.exe` / `FileClean_v*.exe` in `PATH` or `dist/`.
+3. **Source fallback**: `python main.py` (when inside a cloned File-Clean repository).
+4. If none is found, download the latest `FileClean_v*.exe` or `file-clean-cli-skill_v*.zip` from `https://github.com/Zylvia-lin/File-Clean/releases`.
 
-Whenever any CLI argument is passed, `File-Clean` automatically runs in **headless CLI mode** without launching the Qt GUI.
+Whenever any CLI argument is passed, `FileClean.exe` (or `main.py`) automatically runs in **headless CLI mode** without launching the Qt GUI.
 
 ## Mandatory Safety Protocol
 
@@ -24,14 +26,16 @@ Whenever any CLI argument is passed, `File-Clean` automatically runs in **headle
 
 ## Quick Reference
 
+Assume `$FILECLEAN` points to `<skill-dir>/bin/FileClean.exe` (or `FileClean_v*.exe`):
+
 ### 1. List Available Presets
 ```powershell
-python f:\dsh\CleanAbcGeo\main.py --list-presets
+& $FILECLEAN --list-presets
 ```
 
 ### 2. Dry-Run Scan & Export CSV Manifest (Safe)
 ```powershell
-python f:\dsh\CleanAbcGeo\main.py `
+& $FILECLEAN `
   --root "D:\Projects\Shot01" `
   --preset VFX `
   --older-than 14 `
@@ -42,7 +46,7 @@ python f:\dsh\CleanAbcGeo\main.py `
 
 ### 3. Quarantine Clean (Recommended for NAS / Network Shares)
 ```powershell
-python f:\dsh\CleanAbcGeo\main.py `
+& $FILECLEAN `
   --root "Z:\NAS\Shot01" `
   --root "Z:\NAS\Shot02" `
   --dirs "geo, cache" `
@@ -58,7 +62,7 @@ python f:\dsh\CleanAbcGeo\main.py `
 
 ### 4. Recycle Bin Clean (Recommended for Local Drives)
 ```powershell
-python f:\dsh\CleanAbcGeo\main.py `
+& $FILECLEAN `
   --root "D:\Projects\Shot01" `
   --preset VFX `
   --older-than 7 `
