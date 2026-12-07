@@ -94,7 +94,9 @@ jobs:
       - name: Build single-file EXE with Nuitka
         shell: pwsh
         run: |
+          $tag = "${{ steps.release_tag.outputs.tag }}"
           $exeName = "${{ steps.release_tag.outputs.exe_name }}"
+          Set-Content -Path "src/version.py" -Value "from __future__ import annotations`n`nAPP_VERSION = `"$tag`"`n" -Encoding UTF8
           python -m nuitka `
             --standalone `
             --onefile `

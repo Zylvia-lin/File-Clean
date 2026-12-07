@@ -118,3 +118,55 @@ class CleanWorker(QThread):
             self.finished_clean.emit(summary)
         except Exception as exc:
             self.error.emit(str(exc))
+
+
+class UpdateCheckWorker(QThread):
+    update_available = Signal(object)  # ReleaseInfo
+    up_to_date = Signal()
+    error = Signal(str)
+
+    def __init__(self, current_version: str, manual: bool = False, parent=None) -> None:
+        super().__init__(parent)
+        self._current_version = current_version
+        self.manual = manual
+
+    def run(self) -> None:
+        from ..updater import check_for_update
+
+        try:
+            release = check_for_update(self._current_version)
+            if release is not None:
+                self.update_available.emit(release)
+            else:
+                self.up_to_date.emit()
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
+class UpdateDownloadWorker(QThread):
+    progress = Signal(object, object)  # downloaded_bytes, total_bytes
+    finished_download = Signal(str)    # downloaded file path
+    error = Signal(str)
+
+    def __init__(self, release, parent=None) -> None:
+        super().__init__(parent)
+        import threading
+
+        self._release = release
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        from ..updater import download_release_asset
+
+        try:
+            path = download_release_asset(
+                self._release,
+                progress_cb=lambda dl, tot: self.progress.emit(dl, tot),
+                cancel_event=self._cancel_event,
+            )
+            self.finished_download.emit(str(path))
+        except Exception as exc:
+            self.error.emit(str(exc))

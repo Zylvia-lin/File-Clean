@@ -4,6 +4,7 @@ cd /d "%~dp0"
 set "APP_VERSION=%~1"
 if "%APP_VERSION%"=="" set "APP_VERSION=v2.0.0"
 set "EXE_NAME=FileClean_%APP_VERSION%.exe"
+python -c "from pathlib import Path; Path('src/version.py').write_text('from __future__ import annotations\n\nAPP_VERSION = \"%APP_VERSION%\"\n', encoding='utf-8')"
 echo 正在使用 Nuitka 编译 %EXE_NAME% (文件清理工具 %APP_VERSION%) ...
 python -m nuitka ^
   --standalone ^

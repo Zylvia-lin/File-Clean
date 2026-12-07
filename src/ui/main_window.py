@@ -68,7 +68,15 @@ from ..scanner import (
     parse_patterns,
     summarize_by_extension,
 )
-from .workers import CleanWorker, DirSizeWorker, ScanWorker
+from ..updater import ReleaseInfo, get_running_exe_path, launch_updater_script
+from ..version import APP_VERSION
+from .workers import (
+    CleanWorker,
+    DirSizeWorker,
+    ScanWorker,
+    UpdateCheckWorker,
+    UpdateDownloadWorker,
+)
 
 
 REPO_URL = "https://github.com/Zylvia-lin/File-Clean"
@@ -132,7 +140,7 @@ class AboutSponsorDialog(QDialog):
 
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        title_label = QLabel("文件清理工具 (File-Clean)")
+        title_label = QLabel(f"文件清理工具 (File-Clean {APP_VERSION})")
         title_label.setStyleSheet("font-size: 16px; font-weight: 700; color: #0f172a;")
         sub_label = QLabel("免费开源的 CG/VFX 缓存与通用文件批量清理工具")
         sub_label.setStyleSheet("color: #475569; font-size: 12px;")
@@ -252,6 +260,140 @@ class AboutSponsorDialog(QDialog):
         QMessageBox.information(self, "已复制", f"仓库地址已复制到剪贴板：\n{REPO_URL}")
 
 
+class UpdateDialog(QDialog):
+    """Dialog showing available GitHub Release update and handling download/restart."""
+
+    def __init__(self, release: ReleaseInfo, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._release = release
+        self._dl_worker: Optional[UpdateDownloadWorker] = None
+        self.setWindowTitle(f"发现新版本 {release.tag_name}")
+        self.setMinimumWidth(500)
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+
+        title = QLabel(f"发现新版本：{APP_VERSION}  →  {self._release.tag_name}")
+        title.setStyleSheet("font-size: 15px; font-weight: 700; color: #0f172a;")
+        layout.addWidget(title)
+
+        size_hint = f"（安装包大小：{format_size(self._release.asset_size)}）" if self._release.asset_size else ""
+        sub = QLabel(f"发布标题：{self._release.name} {size_hint}")
+        sub.setStyleSheet("color: #475569; font-size: 12px;")
+        layout.addWidget(sub)
+
+        notes = QPlainTextEdit()
+        notes.setReadOnly(True)
+        notes.setMaximumHeight(170)
+        notes.setPlainText(self._release.body or "本次更新未提供详细说明，可点击“前往发布页”查看。")
+        notes.setStyleSheet(
+            "QPlainTextEdit { background-color: #f8fafc; color: #1e293b; "
+            "border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px; }"
+        )
+        layout.addWidget(notes)
+
+        self.dl_status_label = QLabel("")
+        self.dl_status_label.setStyleSheet("color: #334155; font-size: 12px;")
+        self.dl_status_label.setVisible(False)
+        layout.addWidget(self.dl_status_label)
+
+        self.dl_progress = QProgressBar()
+        self.dl_progress.setRange(0, 100)
+        self.dl_progress.setValue(0)
+        self.dl_progress.setVisible(False)
+        layout.addWidget(self.dl_progress)
+
+        btn_row = QHBoxLayout()
+        page_btn = QPushButton("前往发布页")
+        page_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self._release.html_url)))
+        btn_row.addWidget(page_btn)
+        btn_row.addStretch(1)
+
+        self.later_btn = QPushButton("稍后提醒")
+        self.later_btn.clicked.connect(self._on_cancel_or_close)
+        btn_row.addWidget(self.later_btn)
+
+        self.update_btn = QPushButton("立即更新")
+        self.update_btn.setObjectName("primaryBtn")
+        self.update_btn.setEnabled(bool(self._release.download_url))
+        if not self._release.download_url:
+            self.update_btn.setToolTip("该版本未附带 .exe 文件，请点击“前往发布页”手动下载")
+        self.update_btn.clicked.connect(self._on_start_download)
+        btn_row.addWidget(self.update_btn)
+        layout.addLayout(btn_row)
+
+    def _on_start_download(self) -> None:
+        self.update_btn.setEnabled(False)
+        self.later_btn.setText("取消下载")
+        self.dl_status_label.setVisible(True)
+        self.dl_status_label.setText("正在连接 GitHub 下载更新包...")
+        self.dl_progress.setVisible(True)
+        self.dl_progress.setRange(0, 0)
+
+        self._dl_worker = UpdateDownloadWorker(self._release, self)
+        self._dl_worker.progress.connect(self._on_download_progress)
+        self._dl_worker.finished_download.connect(self._on_download_finished)
+        self._dl_worker.error.connect(self._on_download_error)
+        self._dl_worker.start()
+
+    def _on_download_progress(self, downloaded: int, total: int) -> None:
+        if total > 0:
+            pct = int(downloaded * 100 / total)
+            self.dl_progress.setRange(0, 100)
+            self.dl_progress.setValue(min(pct, 100))
+            self.dl_status_label.setText(
+                f"正在下载：{format_size(downloaded)} / {format_size(total)} ({pct}%)"
+            )
+        else:
+            self.dl_status_label.setText(f"正在下载：{format_size(downloaded)}")
+
+    def _on_download_finished(self, file_path: str) -> None:
+        self._dl_worker = None
+        new_exe = Path(file_path)
+        current_exe = get_running_exe_path()
+        if current_exe is not None:
+            self.dl_status_label.setText("下载完成，正在自动替换并重启新版本...")
+            try:
+                launch_updater_script(new_exe, current_exe)
+                self.accept()
+                QApplication.quit()
+            except Exception as exc:
+                QMessageBox.warning(self, "自动替换失败", f"请手动运行已下载的新版本：\n{new_exe}\n\n原因：{exc}")
+                os.startfile(str(new_exe.parent))
+                self.accept()
+        else:
+            self.dl_status_label.setText(f"下载完成（源码运行模式）：{new_exe}")
+            reply = QMessageBox.question(
+                self,
+                "下载完成",
+                f"新版程序已下载至：\n{new_exe}\n\n当前为源码运行模式，是否立即打开所在目录？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                os.startfile(str(new_exe.parent))
+            self.accept()
+
+    def _on_download_error(self, message: str) -> None:
+        self._dl_worker = None
+        self.update_btn.setEnabled(True)
+        self.later_btn.setText("关闭")
+        self.dl_progress.setRange(0, 100)
+        self.dl_progress.setValue(0)
+        self.dl_status_label.setText(f"下载失败：{message}")
+        if "已取消" not in message:
+            QMessageBox.warning(self, "更新下载失败", f"{message}\n\n你也可以点击“前往发布页”通过浏览器下载。")
+
+    def _on_cancel_or_close(self) -> None:
+        if self._dl_worker is not None and self._dl_worker.isRunning():
+            self._dl_worker.cancel()
+            self._dl_worker.wait(2000)
+        self.reject()
+
+
 class SizeTableItem(QTableWidgetItem):
     """QTableWidgetItem that sorts numerically by raw byte size."""
 
@@ -283,10 +425,11 @@ class MainWindow(QMainWindow):
         self._scan_worker: Optional[ScanWorker] = None
         self._dir_size_worker: Optional[DirSizeWorker] = None
         self._clean_worker: Optional[CleanWorker] = None
+        self._update_worker: Optional[UpdateCheckWorker] = None
         self._updating_table = False
 
         self.setAcceptDrops(True)
-        self.setWindowTitle("文件清理工具")
+        self.setWindowTitle(f"文件清理工具 {APP_VERSION}")
         self.resize(1240, 840)
         self._build_ui()
         self._apply_styles()
@@ -297,6 +440,7 @@ class MainWindow(QMainWindow):
             "工具已就绪。支持拖入多个文件夹、设置白名单/时间/体积/版本保留规则，点击“开始扫描”。",
         )
         QTimer.singleShot(0, self._on_open_about_sponsor)
+        QTimer.singleShot(1500, lambda: self._start_update_check(manual=False))
 
     # ---------- Drag & Drop & Window Close ----------
 
@@ -665,6 +809,16 @@ class MainWindow(QMainWindow):
         self.progress_bar.setTextVisible(True)
         self.progress_bar.setValue(0)
         self.statusBar().addPermanentWidget(self.progress_bar, 1)
+
+        self.check_update_btn = QPushButton("检查更新")
+        self.check_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.check_update_btn.setToolTip(f"当前版本 {APP_VERSION}，点击检查 GitHub Releases 新版本")
+        self.check_update_btn.setStyleSheet(
+            "QPushButton { border: none; background: transparent; color: #475569; padding: 2px 8px; font-weight: 500; }"
+            "QPushButton:hover { text-decoration: underline; color: #0f172a; }"
+        )
+        self.check_update_btn.clicked.connect(lambda: self._start_update_check(manual=True))
+        self.statusBar().addPermanentWidget(self.check_update_btn)
 
         self.repo_btn = QPushButton("GitHub 仓库")
         self.repo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1533,6 +1687,50 @@ class MainWindow(QMainWindow):
     def _on_open_about_sponsor(self) -> None:
         dlg = AboutSponsorDialog(self._get_resource_path, self)
         dlg.exec()
+
+    # ---------- Auto Update (GitHub Releases) ----------
+
+    def _start_update_check(self, manual: bool = False) -> None:
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        if manual:
+            self.check_update_btn.setEnabled(False)
+            self.check_update_btn.setText("检查中...")
+        self._update_worker = UpdateCheckWorker(APP_VERSION, manual=manual, parent=self)
+        self._update_worker.update_available.connect(
+            lambda rel, m=manual: self._on_update_available(rel, m)
+        )
+        self._update_worker.up_to_date.connect(
+            lambda m=manual: self._on_update_up_to_date(m)
+        )
+        self._update_worker.error.connect(
+            lambda err, m=manual: self._on_update_error(err, m)
+        )
+        self._update_worker.start()
+
+    def _reset_update_btn(self) -> None:
+        self.check_update_btn.setEnabled(True)
+        self.check_update_btn.setText("检查更新")
+
+    def _on_update_available(self, release: ReleaseInfo, _manual: bool) -> None:
+        self._reset_update_btn()
+        self._append_log("INFO", f"发现新版本 {release.tag_name}（当前 {APP_VERSION}）。")
+        dlg = UpdateDialog(release, self)
+        dlg.exec()
+
+    def _on_update_up_to_date(self, manual: bool) -> None:
+        self._reset_update_btn()
+        if manual:
+            QMessageBox.information(self, "已是最新版本", f"当前版本 {APP_VERSION} 已是最新版本。")
+
+    def _on_update_error(self, message: str, manual: bool) -> None:
+        self._reset_update_btn()
+        if manual:
+            QMessageBox.warning(
+                self,
+                "检查更新失败",
+                f"{message}\n\n请检查网络连接，或直接访问 GitHub Releases 页面查看。",
+            )
 
     # ---------- Logging ----------
 
