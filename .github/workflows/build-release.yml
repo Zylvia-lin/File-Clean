@@ -116,19 +116,42 @@ jobs:
           path: dist/${{ steps.release_tag.outputs.exe_name }}
           retention-days: 14
 
+      - name: Generate release changelog
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.release_tag.outputs.tag }}"
+          $exeName = "${{ steps.release_tag.outputs.exe_name }}"
+          git fetch --tags --force
+          $prevTag = git describe --tags --abbrev=0 "${tag}^" 2>$null
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($prevTag)) {
+            $commits = git log -n 30 --pretty=format:"- %s (%h)"
+          } else {
+            $commits = git log "${prevTag}..HEAD" --pretty=format:"- %s (%h)"
+          }
+          if ([string]::IsNullOrWhiteSpace($commits)) {
+            $commits = "- 常规维护与构建更新"
+          }
+          $notes = @"
+          ## 文件清理工具 $tag Windows 发布版
+
+          - **下载即用**：直接下载下方 ``$exeName``（Windows x64 免安装单文件，基于 Nuitka 编译）。
+          - **构建提交**：``${{ github.sha }}``
+
+          ### 更新日志
+
+          $($commits -join "`n")
+          "@
+          Set-Content -Path "release_notes.md" -Value $notes -Encoding UTF8
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release_tag.outputs.tag }}
           name: ${{ steps.release_tag.outputs.title }}
-          body: |
-            ## 文件清理工具 ${{ steps.release_tag.outputs.tag }} Windows 发布版
-
-            - **下载即用**：直接下载下方 `${{ steps.release_tag.outputs.exe_name }}`（Windows x64 免安装单文件，基于 Nuitka 编译）。
-            - **构建提交**：`${{ github.sha }}`
+          body_path: release_notes.md
           prerelease: false
           make_latest: "true"
-          generate_release_notes: true
+          generate_release_notes: false
           files: dist/${{ steps.release_tag.outputs.exe_name }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
