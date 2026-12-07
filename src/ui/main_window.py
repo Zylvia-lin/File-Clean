@@ -6,13 +6,26 @@ import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent, QFont
+from PySide6.QtCore import QPointF, Qt, QTimer, QUrl
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
+    QFont,
+    QIcon,
+    QPainter,
+    QPen,
+    QPixmap,
+    QPolygonF,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -56,6 +69,187 @@ from ..scanner import (
     summarize_by_extension,
 )
 from .workers import CleanWorker, DirSizeWorker, ScanWorker
+
+
+REPO_URL = "https://github.com/Zylvia-lin/File-Clean"
+ISSUES_URL = "https://github.com/Zylvia-lin/File-Clean/issues"
+
+
+def _create_star_icon(size: int = 16, fill_color: str = "#f59e0b", stroke_color: str = "#d97706") -> QIcon:
+    """Create a crisp vector 5-point star QIcon."""
+    import math
+
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+    cx, cy = size / 2.0, size / 2.0
+    r_outer = size * 0.44
+    r_inner = size * 0.20
+    points = []
+    for i in range(10):
+        angle = math.radians(-90 + i * 36)
+        r = r_outer if i % 2 == 0 else r_inner
+        points.append(QPointF(cx + r * math.cos(angle), cy + r * math.sin(angle)))
+
+    painter.setBrush(QColor(fill_color))
+    painter.setPen(QPen(QColor(stroke_color), 1.0))
+    painter.drawPolygon(QPolygonF(points))
+    painter.end()
+    return QIcon(pixmap)
+
+
+class AboutSponsorDialog(QDialog):
+    """About & Sponsor dialog displaying repository link and donation QR codes."""
+
+    def __init__(self, resource_resolver, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._resolve = resource_resolver
+        self.setWindowTitle("关于与赞助支持")
+        self.setMinimumWidth(520)
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(14)
+
+        # Header: icon + title + subtitle
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        icon_label = QLabel()
+        icon_path = self._resolve("assets/app.png")
+        if not icon_path.exists():
+            icon_path = self._resolve("assets/app.ico")
+        if icon_path.exists():
+            pix = QPixmap(str(icon_path)).scaled(
+                52, 52, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            icon_label.setPixmap(pix)
+            icon_label.setFixedSize(56, 56)
+            header.addWidget(icon_label)
+
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        title_label = QLabel("文件清理工具 (File-Clean)")
+        title_label.setStyleSheet("font-size: 16px; font-weight: 700; color: #0f172a;")
+        sub_label = QLabel("免费开源的 CG/VFX 缓存与通用文件批量清理工具")
+        sub_label.setStyleSheet("color: #475569; font-size: 12px;")
+        title_box.addWidget(title_label)
+        title_box.addWidget(sub_label)
+        header.addLayout(title_box, 1)
+        layout.addLayout(header)
+
+        # Repo link card
+        repo_frame = QFrame()
+        repo_frame.setObjectName("repoCard")
+        repo_frame.setStyleSheet(
+            "QFrame#repoCard { background-color: #ffffff; border: 1px solid #d8dee9; border-radius: 6px; }"
+        )
+        repo_layout = QHBoxLayout(repo_frame)
+        repo_layout.setContentsMargins(14, 10, 12, 10)
+        repo_layout.setSpacing(10)
+
+        repo_label = QLabel(
+            f'GitHub 仓库： <a href="{REPO_URL}" style="color: #2563eb; text-decoration: none;">{REPO_URL}</a>'
+        )
+        repo_label.setOpenExternalLinks(True)
+        repo_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        repo_label.setStyleSheet("border: none; background: transparent; color: #334155;")
+
+        star_btn = QPushButton("Star")
+        star_btn.setIcon(_create_star_icon(16))
+        star_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        star_btn.setToolTip("前往 GitHub 为本项目点亮 Star")
+        star_btn.setStyleSheet(
+            "QPushButton { background-color: #fffbeb; color: #b45309; border: 1px solid #fcd34d; "
+            "border-radius: 5px; padding: 5px 14px; font-weight: 600; }"
+            "QPushButton:hover { background-color: #fef3c7; border-color: #f59e0b; }"
+        )
+        star_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(REPO_URL)))
+
+        repo_layout.addWidget(repo_label, 1)
+        repo_layout.addWidget(star_btn)
+        layout.addWidget(repo_frame)
+
+        # Free & Sponsor message
+        msg_label = QLabel(
+            "本软件完全免费、开源，无广告、无任何功能限制。\n"
+            "如果它确实帮到了你、为你节省了时间，欢迎给仓库点个 Star，\n"
+            "或扫描下方二维码请作者喝杯咖啡，感谢你的支持！"
+        )
+        msg_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        msg_label.setWordWrap(True)
+        msg_label.setStyleSheet(
+            "background-color: #eff6ff; color: #1e3a8a; border: 1px solid #bfdbfe; "
+            "border-radius: 6px; padding: 10px 14px; line-height: 1.5;"
+        )
+        layout.addWidget(msg_label)
+
+        # QR Codes row
+        qr_row = QHBoxLayout()
+        qr_row.setSpacing(16)
+        qr_row.addWidget(self._build_qr_card("微信赞赏", "assets/donate_wechat.png", "#16a34a"))
+        qr_row.addWidget(self._build_qr_card("支付宝赞赏", "assets/donate_alipay.png", "#0284c7"))
+        layout.addLayout(qr_row)
+
+        # Footer: Issue feedback link + close button
+        footer = QHBoxLayout()
+        issue_btn = QPushButton("问题反馈 / 提交 Issue")
+        issue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        issue_btn.setToolTip(f"遇到 Bug 或有功能建议？前往 GitHub Issues 反馈: {ISSUES_URL}")
+        issue_btn.setStyleSheet(
+            "QPushButton { border: none; background: transparent; color: #2563eb; padding: 4px 2px; font-weight: 500; }"
+            "QPushButton:hover { text-decoration: underline; color: #1d4ed8; }"
+        )
+        issue_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(ISSUES_URL)))
+        footer.addWidget(issue_btn)
+        footer.addStretch(1)
+        close_btn = QPushButton("关闭")
+        close_btn.setFixedWidth(90)
+        close_btn.clicked.connect(self.accept)
+        footer.addWidget(close_btn)
+        layout.addLayout(footer)
+
+    def _build_qr_card(self, title: str, rel_path: str, accent_color: str) -> QFrame:
+        card = QFrame()
+        card.setStyleSheet(
+            "QFrame { background-color: #ffffff; border: 1px solid #d8dee9; border-radius: 8px; }"
+        )
+        vbox = QVBoxLayout(card)
+        vbox.setContentsMargins(14, 12, 14, 12)
+        vbox.setSpacing(8)
+        vbox.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        title_lbl = QLabel(title)
+        title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_lbl.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {accent_color}; border: none;")
+        vbox.addWidget(title_lbl)
+
+        img_lbl = QLabel()
+        img_lbl.setFixedSize(188, 188)
+        img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        qr_path = self._resolve(rel_path)
+        if qr_path.exists():
+            pix = QPixmap(str(qr_path)).scaled(
+                184, 184, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            img_lbl.setPixmap(pix)
+            img_lbl.setStyleSheet("border: none; background-color: #ffffff;")
+        else:
+            img_lbl.setText(f"暂未放置二维码\n请将图片放到:\n{rel_path}")
+            img_lbl.setWordWrap(True)
+            img_lbl.setStyleSheet(
+                "border: 1px dashed #cbd5e1; border-radius: 6px; "
+                "color: #94a3b8; font-size: 11px; padding: 8px; background-color: #f8fafc;"
+            )
+        vbox.addWidget(img_lbl)
+        return card
+
+    def _on_copy_repo(self) -> None:
+        QApplication.clipboard().setText(REPO_URL)
+        QMessageBox.information(self, "已复制", f"仓库地址已复制到剪贴板：\n{REPO_URL}")
 
 
 class SizeTableItem(QTableWidgetItem):
@@ -102,6 +296,7 @@ class MainWindow(QMainWindow):
             "INFO",
             "工具已就绪。支持拖入多个文件夹、设置白名单/时间/体积/版本保留规则，点击“开始扫描”。",
         )
+        QTimer.singleShot(0, self._on_open_about_sponsor)
 
     # ---------- Drag & Drop & Window Close ----------
 
@@ -464,12 +659,34 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(1, 1)
         root_layout.addWidget(splitter, 1)
 
-        # 5. Status & Progress Bar
+        # 5. Status & Progress Bar + Repo & Sponsor links
         self.progress_bar = QProgressBar()
         self.progress_bar.setMaximumHeight(16)
         self.progress_bar.setTextVisible(True)
         self.progress_bar.setValue(0)
         self.statusBar().addPermanentWidget(self.progress_bar, 1)
+
+        self.repo_btn = QPushButton("GitHub 仓库")
+        self.repo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.repo_btn.setToolTip(f"访问开源仓库: {REPO_URL}")
+        self.repo_btn.setStyleSheet(
+            "QPushButton { border: none; background: transparent; color: #2563eb; padding: 2px 8px; font-weight: 500; }"
+            "QPushButton:hover { text-decoration: underline; color: #1d4ed8; }"
+        )
+        self.repo_btn.clicked.connect(self._on_open_repo)
+        self.statusBar().addPermanentWidget(self.repo_btn)
+
+        self.sponsor_btn = QPushButton("赞助 / 关于")
+        self.sponsor_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sponsor_btn.setToolTip("本软件完全免费开源，点击查看仓库地址与赞赏二维码")
+        self.sponsor_btn.setStyleSheet(
+            "QPushButton { border: 1px solid #bfdbfe; background: #eff6ff; color: #1d4ed8; "
+            "border-radius: 4px; padding: 2px 10px; font-weight: 600; }"
+            "QPushButton:hover { background: #dbeafe; }"
+        )
+        self.sponsor_btn.clicked.connect(self._on_open_about_sponsor)
+        self.statusBar().addPermanentWidget(self.sponsor_btn)
+
         self.statusBar().showMessage("就绪")
 
     def _apply_styles(self) -> None:
@@ -1301,6 +1518,21 @@ class MainWindow(QMainWindow):
         log_path = cell.data(Qt.ItemDataRole.UserRole)
         if log_path and os.path.isfile(log_path):
             os.startfile(log_path)
+
+    # ---------- About & Sponsor ----------
+
+    def _get_resource_path(self, relative_path: str) -> Path:
+        bundle_candidate = Path(__file__).resolve().parents[2] / relative_path
+        if bundle_candidate.exists():
+            return bundle_candidate
+        return self.base_dir / relative_path
+
+    def _on_open_repo(self) -> None:
+        QDesktopServices.openUrl(QUrl(REPO_URL))
+
+    def _on_open_about_sponsor(self) -> None:
+        dlg = AboutSponsorDialog(self._get_resource_path, self)
+        dlg.exec()
 
     # ---------- Logging ----------
 

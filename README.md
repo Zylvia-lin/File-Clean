@@ -4,6 +4,13 @@
   <img src="assets/app.png" alt="文件清理工具" width="96" height="96" />
 </p>
 
+<p align="center">
+  <a href="https://github.com/Zylvia-lin/File-Clean">GitHub 仓库</a> ·
+  <a href="https://github.com/Zylvia-lin/File-Clean/releases">下载最新版</a> ·
+  <a href="https://github.com/Zylvia-lin/File-Clean/issues">问题反馈</a> ·
+  <a href="#赞助支持">赞助支持</a>
+</p>
+
 一款面向 Windows 平台的 CG/VFX 缓存与通用文件批量清理工具，支持按目录名称、文件格式、修改时间、体积与版本号规则精准筛选扫描，勾选确认后安全清理（回收站 / 隔离区 / 永久删除），并提供无头 CLI 模式便于定时任务与自动化 Pipeline 集成。针对本地大容量磁盘及 SMB/NAS 网络映射盘进行了多线程并发扫描优化。
 
 ---
@@ -92,3 +99,26 @@ python main.py --root Z:\NAS\Shot01 --root Z:\NAS\Shot02 --dirs "geo, cache" --f
 
 - 扫描网络映射盘（如 `P:\`、`Z:\`）时，建议关闭自动统计目录大小、将并发线程设为 `16` 或 `32`，扫描完成后按需点击 **“计算目录大小”** 后台异步统计。
 - 清理网络映射盘文件时，由于网络盘通常不支持 Windows 回收站，推荐优先使用 **“移入隔离区”**（观察确认无误后再统一清空），或选择 **“永久删除”**。
+
+---
+
+## 赞助支持
+
+本软件**完全免费、开源**，无广告、无任何功能限制。
+
+如果你在使用过程中觉得它确实帮到了你、为你节省了宝贵的时间，欢迎：
+- 在 GitHub 仓库 [Zylvia-lin/File-Clean](https://github.com/Zylvia-lin/File-Clean) 点一个 **⭐ Star**；
+- 或者扫描下方二维码请作者喝杯咖啡，你的支持是我持续维护和迭代的动力，非常感谢！
+
+<table>
+  <tr>
+    <td align="center">
+      <b>微信赞赏</b><br />
+      <img src="assets/donate_wechat.png" alt="微信赞赏码" width="200" />
+    </td>
+    <td align="center">
+      <b>支付宝赞赏</b><br />
+      <img src="assets/donate_alipay.png" alt="支付宝赞赏码" width="200" />
+    </td>
+  </tr>
+</table>

@@ -11,7 +11,7 @@ python -m nuitka ^
   --windows-console-mode=disable ^
   --enable-plugin=pyside6 ^
   --windows-icon-from-ico=assets/app.ico ^
-  --include-data-file=assets/app.ico=assets/app.ico ^
+  --include-data-dir=assets=assets ^
   --assume-yes-for-downloads ^
   --output-dir=dist ^
   --output-filename=%EXE_NAME% ^
