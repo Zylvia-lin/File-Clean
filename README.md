@@ -15,6 +15,29 @@
 
 ---
 
+## 赞助支持
+
+本软件**完全免费、开源**，无广告、无任何功能限制。
+
+如果你在使用过程中觉得它确实帮到了你、为你节省了宝贵的时间，欢迎：
+- 在 GitHub 仓库 [Zylvia-lin/File-Clean](https://github.com/Zylvia-lin/File-Clean) 点一个 **⭐ Star**；
+- 或者扫描下方二维码请作者喝杯咖啡，你的支持是我持续维护和迭代的动力，非常感谢！
+
+<table>
+  <tr>
+    <td align="center">
+      <b>微信赞赏</b><br />
+      <img src="assets/donate_wechat.png" alt="微信赞赏码" width="200" />
+    </td>
+    <td align="center">
+      <b>支付宝赞赏</b><br />
+      <img src="assets/donate_alipay.png" alt="支付宝赞赏码" width="200" />
+    </td>
+  </tr>
+</table>
+
+---
+
 ## 主要功能
 
 - **多路径队列与拖拽**：支持手动输入多个目录（用分号 `;` 分隔）、点击“追加目录”或直接将多个文件夹拖入窗口批量扫描。
@@ -99,26 +122,3 @@ python main.py --root Z:\NAS\Shot01 --root Z:\NAS\Shot02 --dirs "geo, cache" --f
 
 - 扫描网络映射盘（如 `P:\`、`Z:\`）时，建议关闭自动统计目录大小、将并发线程设为 `16` 或 `32`，扫描完成后按需点击 **“计算目录大小”** 后台异步统计。
 - 清理网络映射盘文件时，由于网络盘通常不支持 Windows 回收站，推荐优先使用 **“移入隔离区”**（观察确认无误后再统一清空），或选择 **“永久删除”**。
-
----
-
-## 赞助支持
-
-本软件**完全免费、开源**，无广告、无任何功能限制。
-
-如果你在使用过程中觉得它确实帮到了你、为你节省了宝贵的时间，欢迎：
-- 在 GitHub 仓库 [Zylvia-lin/File-Clean](https://github.com/Zylvia-lin/File-Clean) 点一个 **⭐ Star**；
-- 或者扫描下方二维码请作者喝杯咖啡，你的支持是我持续维护和迭代的动力，非常感谢！
-
-<table>
-  <tr>
-    <td align="center">
-      <b>微信赞赏</b><br />
-      <img src="assets/donate_wechat.png" alt="微信赞赏码" width="200" />
-    </td>
-    <td align="center">
-      <b>支付宝赞赏</b><br />
-      <img src="assets/donate_alipay.png" alt="支付宝赞赏码" width="200" />
-    </td>
-  </tr>
-</table>
